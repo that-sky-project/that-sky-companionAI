@@ -773,7 +773,7 @@ class Handler(BaseHTTPRequestHandler):
         u = urlsplit(self.path)
         path = u.path
         action_route = path.removeprefix("/xiaoguang") in ("/api/candle", "/api/stance", "/api/voice",
-                                                               "/api/actions/stop", "/api/actions/play")
+                                                               "/api/actions/stop", "/api/actions/play", "/api/actions/friend-warp")
         chat_send = path in ("/api/chat/send", "/xiaoguang/api/chat/send")
         speed_route = path in ("/api/special-actions/speed", "/xiaoguang/api/special-actions/speed")
         try:

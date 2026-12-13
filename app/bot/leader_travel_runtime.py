@@ -234,17 +234,9 @@ class LeaderTravelRuntime:
                 self.command = dict(cmd)
                 self.pending_transfer = None
                 self.transfer_taken = False
-                # 2026-11-07 T21：同一个落点的重试要保留最初的传送前快照
-                # （例如第一次失败后本地还停在 85.49，但快照是神殿 137.95）；
-                # 换图/换落点才丢弃旧快照。
-                snap = self._same_map_snapshot
-                if (snap is not None
-                        and (cmd['map_id'] != getattr(self.ctl, 'map_id', None)
-                             or isinstance(snap, dict)
-                             and snap.get('map_id') not in (None, cmd['map_id'])
-                             or (cmd.get('variant') or None)
-                             != (getattr(self.ctl, 'variant', None) or None))):
-                    self._same_map_snapshot = None
+                # 协调器在一次请求内部重试，不经过 accept。新请求即使目标
+                # 完全相同，也不得回滚到上一次请求之前的位置。
+                self._same_map_snapshot = None
                 self.resume_gate = self.resume_authorization = None
                 self.resume_reported = False
                 self.current = TravelCoordinator(request, now=now, port=self,
@@ -553,7 +545,25 @@ class LeaderTravelRuntime:
             if self._same_map_snapshot is None:
                 snapshot = getattr(self.ctl, 'snapshot_relocation', None)
                 self._same_map_snapshot = snapshot() if callable(snapshot) else None
+                if isinstance(self._same_map_snapshot, dict):
+                    tr = getattr(self.ctl, 'tracker', None)
+                    self._same_map_snapshot['room_generation'] = getattr(tr, 'room_generation', None)
             return self._same_map_snapshot
+
+    def reject_same_map_relocation(self, move):
+        """本次未切种子。仅重试时可能需要撤销此前的本地落点。"""
+        with self.lock:
+            cur = self.current
+            if (cur is None or not cur.transferred_same_map or cur.phase in TERMINAL
+                    or cur.binding != move.get('_binding') or not move.get('same_map_relocate')):
+                return False
+            if not cur.transfer_retries:
+                self._same_map_snapshot = None
+            status = cur.reject_relocation()
+            self._publish_feedback(self.command, 'rejected', 'runtime_failed')
+            self.log('state', phase=status.phase.value, reason=status.reason,
+                     map_id=self.command['map_id'])
+            return True
 
     def record_scene_target(self, position):
         """本地传送成功后登记实际落点，供协调器做到达判定。"""
@@ -604,6 +614,12 @@ class LeaderTravelRuntime:
             # 期间真的换过图（rejoin/move_switch/服务器复位）时，写回旧图
             # 种子/坐标会让小光出现在别的图的高度（遇境地底可疑路径）。
             snap_map = snapshot.get('map_id') if isinstance(snapshot, dict) else None
+            generation = snapshot.get('room_generation') if isinstance(snapshot, dict) else None
+            tracker = getattr(self.ctl, 'tracker', None)
+            if generation is not None and (not getattr(tracker, 'ready', False)
+                    or generation != getattr(tracker, 'room_generation', None)):
+                self.log('same_map_snapshot_dropped', reason='room_changed', map_id=snap_map)
+                return False
             current_map = getattr(self.ctl, 'map_id', None)
             command_map = (self.command or {}).get('map_id')
             if ((snap_map is not None and current_map is not None and snap_map != current_map)

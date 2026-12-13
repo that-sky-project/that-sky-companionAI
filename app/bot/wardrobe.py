@@ -417,6 +417,8 @@ class Wardrobe:
         if o is None:
             raise RuntimeError("读不到当前装扮")
         self._current, self._current_at = copy.deepcopy(o), now
+        import stand_height
+        stand_height.remember(self.control, o)
         return copy.deepcopy(o)
 
     def original_outfit(self):

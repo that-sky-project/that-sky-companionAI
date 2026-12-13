@@ -306,6 +306,12 @@ class TravelCoordinator:
                 except Exception:pass
         return self.status
 
+    def reject_relocation(self):
+        """The adapter could not validate a safe local landing before moving."""
+        if not self.transferred_same_map:
+            return self.status
+        return self._finish(Phase.FAILED, 'unsafe_relocation')
+
     def cancel(self, *, now, speaker_uuid, command_revision):
         if speaker_uuid!=self.binding.speaker_uuid or type(command_revision) is not int or command_revision<=self.binding.command_revision:
             return self.status

@@ -1349,6 +1349,9 @@ class Companion:
         m = trigger_match(msg)
         content = m.group(1).strip() if m else ""
         # 也接受主人明确的无斜杠短句；不做包含式匹配，不从普通对白推断游戏输入。
+        import friend_warp_runtime
+        if friend_warp_runtime.chat(self, sender, content if m else msg, ch, POSE_CONTROL.parent):
+            return
         if minigame_chat.handle(self, sender, content if m else msg, ch, OWNER, pose_path=POSE_CONTROL):
             return
         travel_origin = (travel_chat_v25.capture_ingress(self, sender, msg, ch, line_id)
@@ -2711,6 +2714,9 @@ class Companion:
             log("control_failed", error=str(exc)[:120], **info)
 
     def _poll_minigame_result(self):
+        # Share the existing feedback tick, not the minigame enable switch.
+        import friend_warp_runtime
+        friend_warp_runtime.feedback(self, POSE_CONTROL.parent)
         if self.dry_run or os.environ.get("CLAUDEWORK_MINIGAME") != "1":
             return
         seen = self.__dict__.setdefault("_minigame_result_ids", [])

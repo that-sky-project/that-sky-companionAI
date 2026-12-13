@@ -289,6 +289,64 @@ def body_origin_profile(raw_body, *, seed_chibi, fallback=DEFAULT_ORIGIN, scale=
     return BodyOriginProfile(chibi if seed_chibi else normal, normal, chibi)
 
 
+# All tf30/31 bootstrap actors examined have this exact pose twice. Restrict
+# correction to the raw seed, never classify by stature, or by feet alone.
+_BOOTSTRAP = {
+    "0x1716174": [31, 31, 31], "0x1716260": [127, 127, 127],
+    BODY: [78, 149, 191], "0x1716464": [16, 14, 15], "0x1716568": [14, 14, 15],
+    FEET[0]: [131, 96, 122], FEET[1]: [122, 96, 130],
+}
+
+
+def bootstrap_stand(raw):
+    if not raw:
+        return False
+    try:
+        pose = anim_pose.pose_values(raw)
+        if pose != {f"{key}|{scope}|1": value for scope in ("current", "history")
+                    for key, value in _BOOTSTRAP.items()}:
+            return False
+        import synth_capture
+        obs = synth_capture.inspect_actor_wire(raw, verified_profile_sha256=anim_pose.SHA,
+                                               check_zero_padding=False)
+        ids = synth_capture._index(obs).get("0x21df444|1", ())
+        return len(ids) == 66 and all((t.kind, t.extent, t.value) == ("bits", 8, 0)
+                                      for t in (obs._tokens[i] for i in ids[-6:-4]))
+    except (KeyError, ValueError, TypeError, IndexError):
+        return False
+
+
+def standing_frame(fields):
+    return (fields.get("mode") == 0 and fields.get("code90") == 7
+            and not any(fields.get(k) for k in ("seated", "emote_hold", "emote_state"))
+            and all(fields.get(k) == 127 for k in ("vx", "vy", "vz")))
+
+
+def stand_height_frame(body, fit, chibi_origin=None):
+    """Final idle frame, after turn/clip/IdleAfterOnce. Never replace a foreign pose."""
+    values = anim_pose.pose_values(body)
+    patch = {}
+    feet = fit.feet
+    if chibi_origin is not None:
+        # Use the existing mask ratio once. No paired chibi torso measurement.
+        feet = round(ORIGIN_ZERO_Y - chibi_origin / ORIGIN_PER_UNIT)
+    for scope in ("current", "history"):
+        for label in (*FEET, BODY):
+            key = f"{label}|{scope}|1"
+            vector = values.get(key)
+            if not vector or vector[1] != _BOOTSTRAP[label][1]:
+                return body
+            y = feet if label in FEET else (fit.torso if chibi_origin is None else vector[1])
+            if y != vector[1]:
+                patch[key] = [vector[0], y, vector[2]]
+    return anim_pose.write_pose_fields(body, patch) if patch else body
+
+
+def origin_for_feet(y):
+    value = ORIGIN_PER_UNIT * (ORIGIN_ZERO_Y - y)
+    return round(value, 3) if ORIGIN_MIN <= value <= ORIGIN_MAX else None
+
+
 def body_origin_offset(body):
     """站好的身体 → 身体原点离脚底多高（米）；看不出（没站好/数据异常）返回 None，调用方用 0.5。"""
     if not body:
@@ -304,8 +362,7 @@ def body_origin_offset(body):
         ys = [v[1] for k, v in p.items() if k.split("|")[0] in FEET and len(v) == 3]
     if not ys:
         return None
-    value = ORIGIN_PER_UNIT * (ORIGIN_ZERO_Y - sum(ys) / len(ys))
-    return round(value, 3) if ORIGIN_MIN <= value <= ORIGIN_MAX else None
+    return origin_for_feet(sum(ys) / len(ys))
 
 
 def force(body, values):

@@ -300,24 +300,34 @@ def watch_moves(cancel, seg_cancel, pending, pose_ctl, own_uuid, current_map, tr
         if tracker is not None and pose_ctl is not None:
             owner = owner_uuid()
             with tracker.lock:
-                changes = [c for c in tracker.level_changes if c[0] > seen]
-                slots = dict(tracker.slots)
-            if stopped():
-                return
-            for t, slot, scene in changes:
+                changes = list(tracker.door_changes)
+                tracker.door_changes.clear()
+            for t, generation, epoch, source_map, who, scene in changes:
                 if stopped():
                     return
                 seen = max(seen, t)
-                who = slots.get(slot)
-                level = fnv32(scene)
-                if who != owner or not pose_ctl.linked_with(owner):
+                relation = getattr(pose_ctl, "last_social", None)
+                if (who != owner or not relation or not pose_ctl.linked_with(owner)
+                        or t < relation["since"]):
                     log("level_change_ignored", scene=scene, by=(who or "")[:8], why="不是牵着/背着小光的哥哥")
                     continue
+                level = fnv32(scene)
                 if not has_capture(own_uuid, level):
                     log("level_change_ignored", scene=scene, why="这个号没有这张图的录制")
                     continue
+                # 查询本地素材可能让出线程。提交前复验房间和关系，不再反查
+                # 可能已释放/复用的主人 slot。仅消费一次、新鲜的接收记录。
                 why = f"被牵着去 {scene}"
-                if publish(level=level, ticket=None, join=owner, why=why):
+                with tracker.lock:
+                    current = (tracker.ready and tracker.room_generation == generation
+                               and tracker.epoch == epoch and source_map == tracker.confirmed_map_id
+                               and source_map == pose_ctl.map_id and 0 <= time.monotonic() - t <= 3.0
+                               and pose_ctl.last_social is relation and pose_ctl.linked_with(owner))
+                    accepted = current and publish(level=level, ticket=None, join=owner, why=why)
+                if not current:
+                    log("level_change_ignored", scene=scene, why="过门记录过期或房间/牵手状态已变化")
+                    continue
+                if accepted:
                     log("move_follow", level=level, scene=scene, why=why)
                 return
         try:
@@ -555,6 +565,19 @@ def main():
         # T21：同图传送失败回滚本地落点时，runner 的 args.variant 也要回退，
         # 否则下一次重连 prepare 仍会按千鸟城种子进来。
         pose_ctl._on_relocation_reverted = lambda variant: setattr(args, "variant", variant)
+        if os.environ.get("XG_FRIEND_WARP_TRIAL") == "1":
+            import friend_warp_evidence
+
+            def warp_post(path, body, **kw):
+                # Reuse the normal business client only for an explicit owner request.
+                import tier_up
+                client = tier_up.client_for(load_account(args.account))
+                if (not tracker.own_uuid or getattr(client, "uid", None) != tracker.own_uuid
+                        or cancel.is_set()):
+                    raise RuntimeError("account_changed")
+                return client.post(path, body, **kw)
+
+            friend_warp_evidence.install(pose_ctl, warp_post)
         from leader_travel_port import install_engine_port
         from leader_travel_runtime import install as install_leader_travel
         install_leader_travel(pose_ctl, has_capture=has_capture,
@@ -695,10 +718,13 @@ def main():
                         if pose_ctl is not None:
                             # T21：传送前记 ctl 快照；传送后登记实际落点。
                             # 游戏/对端拒绝同图传送时，协调器会回滚这份快照。
-                            escort.capture_same_map_snapshot()
-                            pose_ctl.relocate(prepared.current_inputs.actor_bytes(), move['level'],
-                                              variant=move.get('variant'),
-                                              ground_ref=_spawn_reference(prepared))
+                            snapshot = escort.capture_same_map_snapshot()
+                            if snapshot is None or not pose_ctl.relocate(
+                                    prepared.current_inputs.actor_bytes(), move['level'],
+                                    variant=move.get('variant'), ground_ref=_spawn_reference(prepared)):
+                                escort.reject_same_map_relocation(move)
+                                log('escort_same_map_relocate_failed', reason='unsafe_relocation')
+                                return
                             escort.record_scene_target(pose_ctl.position)
                         args.variant = move.get('variant')
                         log('escort_same_map_relocated', map_id=move['level'],

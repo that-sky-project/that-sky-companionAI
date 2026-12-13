@@ -33,7 +33,7 @@ import social_accept
 import social_pose
 import player_status
 import social_invite
-import terrain_spawn
+import stand_guard
 
 # 2026-11 T23-1：真人跳/飞/跳下跟随。文件缺失/关闭时这些模块完全不参与，
 # 现有行为逐字节不变。导入失败也只是保持旧逻辑。
@@ -156,9 +156,14 @@ class RoomTracker:
         self.offers = {}     # slot -> (邀请类型, 对象 slot, 时间)：谁正对谁发起双人互动
         self.own_uuid = None # 小光自己的 uuid（install 设置），用来认出“邀请的是我”
         self.yaws = {}       # slot -> 偏航码（被背时小光朝向跟背人方一致）
+        self.body_origin = {}  # Last measured body height, scoped to this occupant.
+        self.standing_observed = {}
         self.modes = {}      # slot -> 当前动画 mode（双人舞看邀请方是否还在 mode 9）
         self.releases = []   # [(时间, 种类, 发起 slot, 对象 slot)]：主人按了结束（松手 / 放下）
         self.level_changes = []   # [(时间, 发起 slot, 场景名)]：ChangeLevelWithFadeRpc（带路方回遇境/过图）
+        # 过门通知按接收时的身份绑定。与 slot 级的空中跟随提示分开，
+        # 主人刚离开导致的名单刷新不能吞掉还没被 watch_moves 消费的通知。
+        self.door_changes = []
         self.candle_targets = {}  # slot -> 他举蜡烛对着的 slot（0 = 没举）
         self.pending_map_id = self.confirmed_map_id = self.epoch = None
         self.room_generation = 0
@@ -187,10 +192,11 @@ class RoomTracker:
         self.placeables.clear()
         for name in ("slots", "origins", "heights", "height_total", "last_pos", "seated",
                      "seat_book", "seat_witnesses", "seat_checked", "seat_pose_book", "offers", "yaws", "modes", "candle_targets",
-                     "position_observed", "player_status", "_slot_versions"):
+                     "position_observed", "player_status", "_slot_versions", "body_origin", "standing_observed"):
             getattr(self, name).clear()
         self.releases.clear()
         self.level_changes.clear()
+        self.door_changes.clear()
         self.level_owner = None                 # T70-10
         self.social_events.clear()
         self._attachment_events.clear()
@@ -286,6 +292,9 @@ class RoomTracker:
             if not self.ready or len(body) < 4 or body[1] != self.epoch:
                 return
             room_generation = self.room_generation
+            sender = body[2]
+            source = self.slots.get(sender)
+            source_version = self._slot_versions.get(sender)
         off = 4
         while off + 7 <= len(body):
             key, size = struct.unpack_from("<I", body, off)[0], body[off + 5] | body[off + 6] << 8
@@ -300,8 +309,19 @@ class RoomTracker:
                         if (not self.ready or room_generation != self.room_generation
                                 or body[off + 7] not in self.slots):
                             return
-                        self.level_changes.append((time.monotonic(), body[off + 7], scene.decode()))
+                        observed = time.monotonic()
+                        name = scene.decode()
+                        self.level_changes.append((observed, body[off + 7], name))
                         del self.level_changes[:-20]
+                        # 只消费来自同房真实带路人的下行：sender 与发起 slot 必须一致；
+                        # 不推断门 ID，也不把观察到的 RPC 复制成自己的上行。
+                        if (sender and source and sender == body[off + 7] and body[off + 4] == 0
+                                and self.slots.get(sender) == source
+                                and self._slot_versions.get(sender) == source_version
+                                and name[0].isalpha() and name.isidentifier()):
+                            self.door_changes.append((observed, room_generation, self.epoch,
+                                                      self.confirmed_map_id, source, name))
+                            del self.door_changes[:-20]
                     try:   # T72：记下原生换图消息原文（看两个尾字段怎么填）
                         if not _os.environ.get("XG_RESEARCH_LOG"): raise OSError("research log off")
                         with open(_os.path.join(str(CONTROL_DIR), "change_level_seen.log"), "a", encoding="utf-8") as _fh:
@@ -540,7 +560,8 @@ class RoomTracker:
                 if slot in slots:
                     self._slot_versions[slot] = self._next_slot_version
             for name in ("origins", "last_pos", "seated", "seat_checked", "offers", "yaws", "modes", "candle_targets",
-                         "position_observed", "player_status", "_room_actor_presence_v20"):
+                         "position_observed", "player_status", "_room_actor_presence_v20",
+                         "body_origin", "standing_observed"):
                 cache = getattr(self, name)
                 for slot in changed:
                     cache.pop(slot, None)
@@ -621,9 +642,15 @@ class RoomTracker:
                         body_origin = social_pose.body_origin_offset(actor_body)
                     except Exception:
                         body_origin = None
-                    if body_origin is not None:
-                        with self.lock:
-                            self.__dict__.setdefault("body_origin", {})[slot] = body_origin
+                    with self.lock:
+                        if (not self.ready or room_generation != self.room_generation
+                                or self.slots.get(slot) != identity or self._slot_versions.get(slot) != slot_version):
+                            return
+                        if body_origin is not None:
+                            self.body_origin[slot] = body_origin
+                            self.standing_observed[slot] = now_mono
+                        else:
+                            self.standing_observed.pop(slot, None)
                     st = anim_pose.social_state(actor_body)
                     seat_profile = None
                     if st is not None and st.get("seat"):
@@ -683,6 +710,10 @@ class RoomTracker:
         for label, kind, width, name in (("0x21de648", "raw", 1, "carrier_slot"),
                 ("0x21df130", "raw", 1, "leader_slot"), ("0x21df158", "bits", 2, "hold_state")):
             values[name] = field(label, kind, width)
+        try:
+            values["follower_hand"] = field("0x21df170", "bits", 2)
+        except (ValueError, StopIteration, IndexError, TypeError):
+            values["follower_hand"] = None
         # Animation failure must not turn valid carry/hold data into detachment.
         try:
             loc = anim_pose._locate(observed)
@@ -1161,6 +1192,8 @@ class PoseController(SeatTiltControllerMixin, threading.Thread):
         self.path, self.seed, self.tracker, self.log, self.stop = Path(control_path), seed, tracker, log, stop
         self.seed_heading = anim_pose.yaw_heading(anim_pose.read(seed)["yaw1"])   # 种子录制时的朝向
         self._origin_scale = social_pose.configured_chibi_scale()
+        import stand_height
+        self._height_source = stand_height.Source(CONTROL_DIR, account, log) if stand_height.enabled() else None
         self._remember_chibi(seed)
         self.base = seed                   # 姿态底板（待机或举烛），动画字段由 post 按时间表覆盖
         self.last_mtime = None
@@ -1220,6 +1253,8 @@ class PoseController(SeatTiltControllerMixin, threading.Thread):
         self._seed_source = "install"      # 诊断：当前 seed 是谁写进来的
         self._landing_applied = None       # 上次落点复核/传送的 (epoch, slot, origin)
         self._grounded = False             # 当前 home 是否已经被真实地形校正过（决定选层参考顺序）
+        self._safe_stand = None             # Only same-room verified ground; not a rendered pose
+        self._release_pending = None
         self._last_reground = 0.0          # 待机时最多每秒按真实地形校正一次
         self.sitting = None                # 正坐着的座位号
         self.stand_spot = None             # 坐下前站的位置（站起后回到这里）
@@ -1621,6 +1656,8 @@ class PoseController(SeatTiltControllerMixin, threading.Thread):
                 motion = None
             else:
                 self.position = sample.position
+                if getattr(sample, "grounded", False) is True:
+                    stand_guard.save(self, self.position)
                 terrain_sample = sample
         posed = False
         air = getattr(self, "_air_motion", None)
@@ -1673,7 +1710,9 @@ class PoseController(SeatTiltControllerMixin, threading.Thread):
             pos, heading, body, posed = self._hold_attach(soc, now, pos, heading, body, posed)
         if soc is not None and soc["kind"] == "carry":
             o = self.tracker.origins.get(soc["slot"])
-            if o is not None:
+            if (o is not None and self.tracker.slots.get(soc["slot"]) == soc["who"]
+                    and self.social is soc):
+                soc["ground_center"] = (o[0], self._peer_y_as_own(soc["slot"], o[1]), o[2])
                 pos = self.position = tuple(o[:3])
         if pos != self.home:
             body = anim_pose.write_origin(body, pos)
@@ -1803,188 +1842,96 @@ class PoseController(SeatTiltControllerMixin, threading.Thread):
         except Exception:
             return y
 
-    def _reground(self, why="terrain", ground_ref=None, allow_player_fallback=True,
+    def _standing_idle(self):
+        game = getattr(self, "_minigame", None)
+        return (self.motion is None and self.sitting is None and not self.holding
+                and self.social is None and not self._active_running()
+                and getattr(self, "_air_motion", None) is None
+                and not getattr(self, "_prop_seat_state", None)
+                and not getattr(self, "_sit_pending", None)
+                and not isinstance(self.event, (anim_pose.GroundSitEvent, anim_pose.SitEvent))
+                and not (isinstance(self.event, anim_pose.GroundGetUpEvent)
+                         and (self.event.start is None or self.event.phase(time.monotonic())[0] != "idle"))
+                and self.state.get("pose") not in ("sit", "ground_sit", "social", "fly")
+                and self.state.get("phase") != "ground_getup"
+                and not (game and game.active()))
+
+    def _reground(self, why="terrain", ground_ref=None, allow_player_fallback=False,
                   allow_social=False):
-        """待机时按真实地形把出生点/站位高度校正一层；不改水平位置、不加偏移。
-
-        还没贴地时先信目录/标注的意图高度，其次带路人，再其次自己/出生点；
-        已经贴地后先信自己当前层（不会因为带路人站在下层就被带下去），
-        再信目录、带路人。真实地形查不到时才允许用参考玩家的 y 兜底。
-
-        2026-11-07 T20：``allow_social=True`` 时 social（牵手/背/抱）也能跑，
-        但只改 home/seed，不碰 social 正在控制的 position；这样到达时即使
-        地形 worker 还没 ready，social 一结束就能用正确的落点高度。
-        """
-        social = self.social is not None
-        if social and not allow_social:
+        """Only this seed's wire height can select a spawn layer. Never borrow peer Y."""
+        if not self._standing_idle() or self.position != self.home:
             return False
-        if self.motion is not None or self.sitting is not None or self.holding:
-            return False
-        if self._active_running():
-            return False
-        x, y, z = self.home
-        ref = self._placement_ref_y if ground_ref is None else ground_ref
-        own_y = (self.position[1] if (not social and tuple(self.position) == tuple(self.home))
-                 else None)
-        # 2026-11-07 T22：wire 是落点 Actor 自己的原点高度（玩家下行坐标），
-        # 和 terrain_ground 同基准。遇境的目录标注提供的是 geometry y
-        # (0.6518)，比 wire (1.1518) 低 0.5 m；拿它当 near_y 会在多层地面
-        # 里选到下面一层。未贴地时先信 wire，再信目录意图高度。
-        wire = self._placement_wire_y
-        order = (('own', 'wire', 'placement', 'leader', 'spawn') if self._grounded
-                 else ('wire', 'placement', 'leader', 'own', 'spawn'))
-        candidates = terrain_spawn.reference_candidates(
-            leader_y=self._fresh_peer_y(), placement_ref=ref, own_y=own_y, spawn_y=y,
-            wire_ref=wire, order=order)
-        new_y, used, source = terrain_spawn.choose_height(
-            self.terrain_ground, x, z, candidates,
-            allow_player_fallback=allow_player_fallback)
-        if source == 'terrain':
-            self._grounded = True
-        if new_y is None or not math.isfinite(new_y) or abs(new_y - y) < 0.01:
-            return False
-        if source == 'player_fallback' and abs(new_y - y) > 5.0:
-            # 参考玩家和目录落点差太远（例如千鸟城在 658 m 外）：不用他的 y
-            # 覆盖目录高度，等真实地形 ready 后按地形选层。
-            return False
-        old_home = self.home
-        self.home = (x, new_y, z)
-        # 引擎每帧从 seed 重建 Actor；把两份坐标一起改掉，后面不再逐帧写 origin。
-        self.seed = anim_pose.write_origin(self.seed, self.home)
-        self.base = anim_pose.write_origin(self.base, self.home)
-        if not social and tuple(self.position) == tuple(old_home):
-            self.position = self.home
-        self._terrain_last_position = self.position
-        if not (self.holding or self.social):
-            self._set_override(self.base)
-        self.log("terrain_reground", why=why, map_id=getattr(self, "map_id", None),
-                 variant=getattr(self, "variant", None),
-                 y_before=round(y, 3), y_after=round(new_y, 3),
-                 reference=used, source=source,
-                 placement_ref_y=None if ref is None else round(ref, 3),
-                 placement_wire_y=None if wire is None else round(wire, 3),
-                 seed_source=self._seed_source, seed_origin=self._seed_origin(),
-                 override_origin=self._override_origin())
-        return True
-
-    def _spawn_y_fix(self, why):
-        """T70-11：control/spawn_y_fix.json = {map_id: {"wire": 目录高度, "delta": 真实地面-目录}}（离线由静态地形算）。
-        仍站在目录出生点时立即把高度改到真实地面，不等地形 worker（大图要几十秒）。只往上抬 0.03~0.5 m（往下的大差值多是查到下层地形，不信）。"""
-        path = Path(self.path).parent / "spawn_y_fix.json"
-        try:
-            mtime = path.stat().st_mtime
-        except OSError:
-            return False
-        cache = getattr(self, "_spawn_fix_cache", None)
-        if cache is None or cache[0] != mtime:
-            cache = (mtime, json.loads(path.read_text(encoding="utf-8")))
-            self._spawn_fix_cache = cache
-        row = cache[1].get(str(getattr(self, "map_id", None)))
-        if not isinstance(row, dict):
-            return False
-        wire, delta = row.get("wire"), row.get("delta")
-        if not isinstance(wire, (int, float)) or not isinstance(delta, (int, float)):
-            return False
-        x, y, z = self.home
-        if abs(y - wire) > 0.05 or not (0.03 <= delta <= 0.5):
-            return False
-        new_y = wire + delta
-        self.home = (x, new_y, z)
-        self.seed = anim_pose.write_origin(self.seed, self.home)
-        self.base = anim_pose.write_origin(self.base, self.home)
-        self.position = self.home
-        self._terrain_last_position = self.position
-        if not (self.holding or self.social):
-            self._set_override(self.base)
-        self.log("spawn_y_fix", why=why, map_id=getattr(self, "map_id", None),
-                 y_before=round(y, 3), y_after=round(new_y, 3))
-        return True
+        return self._reground_position(why)
 
     def _reground_position(self, why="social_end"):
-        """Social 结束后按当前位置的 x/z 复核 y；不改 x/z，也不把 home 拉过去。
-
-        优先用落点 placement 的 wire y（A 修好后就是上层地板）；地形 ready 后
-        再按真实地形校正。离落点较远时先信自己当前层，避免把“走到别处”的
-        小光按出生点高度硬拽回去。
-        """
-        if self.motion is not None or self.sitting is not None or self.holding:
+        """Validate the ACTUAL point, even away from spawn. Never retarget home to a neighbour."""
+        if not self._standing_idle():
             return False
-        x, y, z = self.position
-        hx, hy, hz = self.home
-        near_home = ((x - hx) ** 2 + (z - hz) ** 2) ** 0.5 <= 3.0
-        # 落点附近的 home y 就是权威高度：A 修好后它来自 placement wire y，
-        # 地形 ready 后它会被 terrain_reground 校正；两种都比 social 的 position 可信。
-        ref = hy if near_home else self._placement_ref_y
-        # 落点附近（social 带到后通常就在落点 3 m 内）永远先信 home y：
-        # 哥哥可能站在下层/半空，先信自己的 y 会把小光留在下层。走远之后才先信
-        # 自己当前层，避免把“走到别处”的小光按出生点高度硬拽回去。
-        if near_home:
-            order = ('placement', 'own', 'spawn')
+        old, home = tuple(self.position), tuple(self.home)
+        scope = stand_guard.binding(self)
+        at_home = old == home
+        ref = old
+        if at_home and not self._grounded and self._placement_wire_y is not None:
+            ref = (old[0], self._placement_wire_y, old[2])
+        pending = getattr(self, "_release_pending", None)
+        if pending and pending[:2] != (scope, old):
+            self._release_pending = pending = None
+        if pending:
+            point, source = stand_guard.release(self, old, pending[2])
         else:
-            order = ('own', 'placement', 'spawn')
-        candidates = terrain_spawn.reference_candidates(
-            leader_y=None, placement_ref=ref, own_y=y, spawn_y=hy, order=order)
-        new_y, used, source = terrain_spawn.choose_height(
-            self.terrain_ground, x, z, candidates, allow_player_fallback=False)
-        if new_y is None:
-            # 地形 worker 还没 ready：落点附近直接用 home y（placement / 上次地形校正）。
-            if near_home and math.isfinite(hy):
-                new_y, used, source = float(hy), 'home', 'placement'
-            else:
-                return False
-        if not math.isfinite(new_y) or abs(new_y - y) < 0.01:
+            point = stand_guard.support(self, ref, recover=True)
+            source = "terrain"
+        if (scope != stand_guard.binding(self) or self.position != old
+                or self.home != home or not self._standing_idle()):
             return False
-        if source == 'terrain':
-            self._grounded = True
-        self.position = (x, new_y, z)
-        self._terrain_last_position = self.position
-        if near_home:
-            self.home = (hx, new_y, hz)
-            self.seed = anim_pose.write_origin(self.seed, self.home)
-            self.base = anim_pose.write_origin(self.base, self.home)
-            if not (self.holding or self.social):
-                self._set_override(self.base)
-        elif tuple(self.position) != tuple(self.home):
-            self._set_override(self.base)
-        self.log("terrain_reground", why=why, map_id=getattr(self, "map_id", None),
-                 y_before=round(y, 3), y_after=round(new_y, 3),
-                 reference=used, source=source)
+        if point is not None:
+            self._release_pending = None
+            if source != "last_safe":
+                stand_guard.save(self, point)
+                if at_home and source == "terrain":
+                    self._grounded = True
+        else:
+            point = stand_guard.last(self)
+            source = "last_safe"
+            if point is None:
+                return False
+        if math.dist(old, point) < .001:
+            self._terrain_last_position = self.position
+            return False
+        if at_home and source == "terrain":
+            seed = anim_pose.write_origin(self.seed, point)
+            base = anim_pose.write_origin(self.base, point)
+            self.home, self.seed, self.base = point, seed, base
+        self.position = self._terrain_last_position = point
+        self._set_override(self.base)
+        self.log("terrain_reground", why=why, map_id=self.map_id, source=source,
+                 y_before=round(old[1], 3), y_after=round(point[1], 3), at_home=at_home)
         return True
 
     def _reground_tick(self):
-        """待机/到达 social 时每秒重查一次：地形 ready 后按落点参考复核楼层。"""
         now = time.monotonic()
         if now - self._last_reground < 1.0:
             return False
         self._last_reground = now
-        if self.social is not None:
-            # 牵手/背/抱带到后也是到达：只校正 home/seed，position 仍由 social 控制。
-            return self._reground("social", allow_player_fallback=False, allow_social=True)
-        if self.motion is not None or self.sitting is not None or self.holding:
-            return False
-        if tuple(self.position) != tuple(self.home):
-            return False
-        # 地形后端还没 ready 时先保持种子高度（等真实地形）；后端已 ready
-        # 但该点查不到几何时，才按参考玩家脚下 y 兜底（不加偏移）。
-        return self._reground("idle",
-                              allow_player_fallback=bool(getattr(self, "_terrain_prepared", False)))
+        return self._reground_position("idle")
 
     def terrain_ground(self, x, z, near_y=None):
         """按 (x, z) 查当前场景的真实地面高度（玩家下行坐标，即 Actor 原点坐标）。
 
         near_y 用来在双层地面里选离它最近的那层（牵手/贴身/走近某人时传那个人的 y）。
         几何没加载（还没走过路/没有地形后端）、点在网格外或查询失败都返回 None，
-        调用方再用参考玩家的脚下 y 兜底。2026-11-06 起所有定点站位都用这个，
+        无可靠支撑时站位层保留同图已确认位置，不借用参考玩家的高度，
         不再加 ground_offset（那套“格子高度 + 站立偏移”已弃用）。
         """
         adapter = getattr(self, "_terrain_adapter", None)
-        if not callable(getattr(adapter, "terrain_ground", None)):
+        if not callable(getattr(adapter, "terrain_ground", None)) or not stand_guard.current(self, adapter):
             return None
         try:
             from skyterrain.ground import query as _terrain_ground
         except Exception:
             return None
-        return _terrain_ground(adapter, x, z, near_y)
+        y = _terrain_ground(adapter, x, z, near_y)
+        return y if stand_guard.current(self, adapter) else None
 
     def ground_offset(self):
         """2026-11-06 弃用：小光站位高度改用真实地形（terrain_ground），不再加任何偏移。
@@ -2236,7 +2183,8 @@ class PoseController(SeatTiltControllerMixin, threading.Thread):
         new_mask = _chibi_mask(new_seed)
         switched_chibi = new_mask != previous_mask and None not in (new_mask, previous_mask)
         pending = getattr(self, "_pending_chibi_outfit", None)
-        if (switched_chibi or pending) and self._hop_running():
+        height = getattr(self, "_height_source", None)
+        if (switched_chibi or pending or (height and height.changes(outfit))) and self._hop_running():
             # Fixed-step Hop pins the Actor seed identity (including outfit).
             # Commit at release, never invalidate an in-air proof for clothing.
             if pending and isinstance(changes, list) and isinstance(pending[1], list):
@@ -2270,6 +2218,8 @@ class PoseController(SeatTiltControllerMixin, threading.Thread):
             _write_appearance_json(CONTROL_DIR / "outfit.json", outfit)
         except OSError as exc:
             self.log("outfit_persist_error", error=str(exc)[:160])
+        if height:
+            height.observe(outfit)
         self._remember_chibi(new_seed)
         self.seed, self.base = new_seed, new_base
         self._set_override(new_override)  # One publish: mask and counter travel together.
@@ -2392,6 +2342,10 @@ class PoseController(SeatTiltControllerMixin, threading.Thread):
             "placement_ref_y": self._placement_ref_y,
             "placement_wire_y": self._placement_wire_y,
             "grounded": bool(self._grounded),
+            "safe_stand": getattr(self, "_safe_stand", None),
+            "release_pending": getattr(self, "_release_pending", None),
+            "link_center": (self.social or {}).get("ground_center"),
+            "room_generation": getattr(self.tracker, "room_generation", None),
             "variant_position": (None if getattr(self, "_variant_position", None) is None
                                  else tuple(self._variant_position)),
             "state": dict(self.state or {}),
@@ -2416,7 +2370,11 @@ class PoseController(SeatTiltControllerMixin, threading.Thread):
             return False
         current_map = getattr(self, "map_id", None)
         snapshot_map = snapshot.get("map_id")
-        if snapshot_map is not None and current_map is not None and snapshot_map != current_map:
+        if ("room_generation" in snapshot
+                and snapshot["room_generation"] != getattr(self.tracker, "room_generation", None)):
+            self.log("relocate_revert_dropped", reason="room_changed")
+            return False
+        if current_map is None or snapshot_map != current_map:
             self.log("relocate_revert_dropped", reason="map_changed",
                      snapshot_map_id=snapshot_map, map_id=current_map,
                      variant=getattr(self, "variant", None),
@@ -2435,6 +2393,8 @@ class PoseController(SeatTiltControllerMixin, threading.Thread):
             self._placement_ref_y = snapshot.get("placement_ref_y")
             self._placement_wire_y = snapshot.get("placement_wire_y")
             self._grounded = bool(snapshot.get("grounded"))
+            self._safe_stand = snapshot.get("safe_stand")
+            self._release_pending = snapshot.get("release_pending")
             vp = snapshot.get("variant_position")
             self._variant_position = None if vp is None else tuple(vp)
             self.state = dict(snapshot.get("state") or {"pose": "idle"})
@@ -2455,6 +2415,12 @@ class PoseController(SeatTiltControllerMixin, threading.Thread):
                              "source": "restore_relocation"}
         else:
             self.set_landing(self.map_id, self.variant, self.position, "restore_relocation")
+        # A snapshot of a social/air frame is not a valid standing pose by itself.
+        if not self.social and not self.motion and (self.state.get("pose") in ("social", "fly")
+                                                   or snapshot.get("link_center") is not None):
+            self.state = {"pose": "idle"}
+            self._release_pending = (stand_guard.binding(self), self.position, snapshot.get("link_center"))
+        self._reground_position("restore_relocation")
         self._set_override(self.base, force=True)
         self.log("relocate_reverted", map_id=self.map_id, variant=self.variant,
                  at=[round(v, 3) for v in self.position],
@@ -2470,8 +2436,7 @@ class PoseController(SeatTiltControllerMixin, threading.Thread):
         ``ground_ref`` 是目录/标注的意图高度（只当真实地形选层参考）；
         ``variant`` 是命名落点（None=原点）；``source`` 只用于诊断（是谁
         换的图/落点：install / same_peer_level_update / move_switch / rejoin）。
-        同图换落点时立刻按真实地形校正高度，跨图则等新房间的坐标到了再由
-        _reground_tick 校正。
+        同图 relocate 在失效前查目标地形；其他入口等新房同图地形就绪再复核。
         """
         if self._is_home_map():
             self._clear_home_seats()
@@ -2479,6 +2444,10 @@ class PoseController(SeatTiltControllerMixin, threading.Thread):
         self._voice_gen = getattr(self, "_voice_gen", 0) + 1   # T23-7：换图套用 control/voice 时作废旧计时器
         self._seed_source = source or ("switch_map_variant" if variant is not None else "switch_map")
         self._grounded = False
+        self._safe_stand = None
+        self._release_pending = None
+        self._last_reground = 0.0
+        self._terrain_prepared = False
         self.raw_seed = seed
         self.seed = with_appearance(social_pose.stand(seed))
         self.seed_heading = anim_pose.yaw_heading(anim_pose.read(self.seed)["yaw1"])
@@ -2495,9 +2464,6 @@ class PoseController(SeatTiltControllerMixin, threading.Thread):
         # 不会出现“先 pop 再补写”的空窗。
         self.set_landing(map_id, variant, self.home, source or self._seed_source)
         self.reset("switch_map")
-        if same_map:
-            self._reground("switch_map", ground_ref=ground_ref,
-                           allow_player_fallback=False)
         # 目标命名落点的实际落点；协调器用它判断“variant 切了但人没到”。
         self._variant_position = tuple(self.home)
         # 2026-11-07 T21：同图换落点不换引擎，引擎内部 _actor_seed 还是旧房间
@@ -2545,34 +2511,23 @@ class PoseController(SeatTiltControllerMixin, threading.Thread):
         同图重进同一 level 的 same-peer 迁移被 ``source._map == target.map_id``
         明确拒绝，因此这里复用“本地换种子 + 原生传送”这条已存在的机制。
         """
-        same_map = map_id == getattr(self, "map_id", None)
-        self._seed_source = "relocate"
-        rpc_y = None
-        if same_map:
-            # 同一个场景的地形后端还挂着：先按目标 xz 查好真实层，再把种子里的
-            # 两份坐标改掉。switch_map 会 invalidate 地形，必须在此之前查。
-            x, y, z = anim_pose.read_origin(seed)
-            # 2026-11-07 T20：目标落点自己的高度是种子 wire y；旧位置的 own/leader
-            # 高度绝不能当兜底（日志 12:42:24 曾把 136.087 带到千鸟城）。
-            basis_delta = self._body_origin_profile(seed).recorded - self._body_origin_profile().recorded
-            candidates = terrain_spawn.reference_candidates(
-                placement_ref=ground_ref, spawn_y=y - basis_delta, order=('placement', 'spawn'))
-            new_y, _used, _source = terrain_spawn.choose_height(
-                self.terrain_ground, x, z, candidates, allow_player_fallback=False)
-            if new_y is not None:
-                new_y += basis_delta
-            if new_y is None and math.isfinite(y):
-                new_y = y                       # 地形没 ready：用目标 placement 的 wire y
-            if new_y is not None and math.isfinite(new_y):
-                seed = anim_pose.write_origin(seed, (x, new_y, z))
-                rpc_y = float(new_y)
-        self.switch_map(seed, map_id, ground_ref=ground_ref, variant=variant, source="relocate")
+        same_map = map_id is not None and map_id == getattr(self, "map_id", None)
         if not same_map:
             return False
-        # 地形后端已被 switch_map 失效；种子高度已在上面按真实地形写好，
-        # 后续 _reground_tick 等后端重新 ready 后再复核，避免用玩家 y 覆盖。
-        if rpc_y is None:
-            rpc_y = float(self.position[1])
+        # Query BEFORE switch_map invalidates the worker. Use the destination
+        # Actor wire basis, not an annotation, previous map or leader height.
+        x, y, z = anim_pose.read_origin(seed)
+        basis_delta = self._body_origin_profile(seed).recorded - self._body_origin_profile().recorded
+        scope = stand_guard.binding(self)
+        point = stand_guard.support(self, (x, y-basis_delta, z))
+        if point is None or scope != stand_guard.binding(self):
+            self.log("relocate_rejected", reason="ground_unconfirmed", map_id=map_id)
+            return False
+        rpc_y = point[1] + basis_delta
+        seed = anim_pose.write_origin(seed, (x, rpc_y, z))
+        self.switch_map(seed, map_id, ground_ref=ground_ref, variant=variant, source="relocate")
+        stand_guard.save(self, self.position)
+        self._grounded = True
         if LAST_EPOCH is not None:
             try:
                 with self.tracker.lock:
@@ -2630,7 +2585,7 @@ class PoseController(SeatTiltControllerMixin, threading.Thread):
     def _hold_attach(self, soc, now, pos, heading, body, posed):
         """牵手：保持初次贴近的一侧、同朝向；按带路方的位移估速度，在动就播走路（同 walk 的写法）。"""
         o = self.tracker.origins.get(soc["slot"])
-        if o is None:
+        if o is None or ("who" in soc and self.tracker.slots.get(soc["slot"]) != soc["who"]):
             return pos, heading, body, posed
         yaw = self.tracker.yaws.get(soc["slot"])
         h = anim_pose.yaw_heading(yaw) if yaw is not None else (heading or 0.0)
@@ -2652,15 +2607,26 @@ class PoseController(SeatTiltControllerMixin, threading.Thread):
                      rel=[round(px, 2), round(pz, 2)])
         x = o[0] - side * math.cos(r) * HOLD_DISTANCE
         z = o[2] + side * math.sin(r) * HOLD_DISTANCE
-        # 他脚下就是真实地面：优先查当前场景地形；查不到再用他的 y。都不加站立偏移。
-        g = self.terrain_ground(x, z, o[1])
-        if g is None and not self._grounded and self._placement_wire_y is not None:
-            # 2026-11-07 T20：地形 worker 还没 ready 时，牵手/背/抱到达落点附近
-            # 先信落点自己的 placement wire y；哥哥可能站在下层，不能把他 y 当小光的高度。
-            hx, _hy, hz = self.home
-            if (x - hx) ** 2 + (z - hz) ** 2 <= 9.0:
-                g = self._placement_wire_y
-        pos = (x, g if g is not None else self._peer_y_as_own(soc["slot"], o[1]), z)
+        # Display follows the owner on the original hand at all times.
+        # A missed support ray cannot change XZ or authorise a new standing anchor.
+        scope = stand_guard.binding(self)
+        # Crossing a mesh on a fast ascent/descent is not a landing. Keep
+        # the decision for every render of the same leader sample.
+        previous = soc.get("hand_sample")
+        if not previous or previous[0] != o[3]:
+            soc["vertical_transit"] = bool(previous and abs(o[1] - previous[1]) > .4)
+            soc["hand_sample"] = (o[3], o[1])
+        verify = now - soc.get("verified_at", -1.0) >= .25 or now < soc.get("verified_at", -1.0)
+        pos, support, center = stand_guard.hand_frame(
+            self, o, soc["slot"], x, z, transit=soc["vertical_transit"], verify=verify)
+        if verify:
+            soc["verified_at"] = now
+        if (getattr(self, "social", soc) is not soc or stand_guard.binding(self) != scope
+                or ("who" in soc and self.tracker.slots.get(soc["slot"]) != soc["who"])):
+            return self.position, self.heading, body, posed
+        soc["ground_center"] = center
+        if support is not None:
+            stand_guard.save(self, support)
         # 速度按带路方坐标更新之间算（对方坐标约 10 次/秒才来一次，两次之间保持上次的速度）
         prev = getattr(self, "hold_prev", None)
         v = getattr(self, "hold_v", None) or (0.0, 0.0, 0.0)
@@ -2686,6 +2652,8 @@ class PoseController(SeatTiltControllerMixin, threading.Thread):
         return pos, h, body, posed
 
     def _remember_chibi(self, seed):
+        if getattr(self, "_height_source", None):
+            self._stand_fit = self._height_source.bind(self.raw_seed)
         if not getattr(self, "_chibi_seen", False):
             self._chibi_seen = (_chibi_mask(self.raw_seed) is True or _chibi_mask(seed) is True)
 
@@ -2695,15 +2663,18 @@ class PoseController(SeatTiltControllerMixin, threading.Thread):
             fallback = getattr(self, "_origin_fallback", social_pose.DEFAULT_ORIGIN)
         scale = getattr(self, "_origin_scale", social_pose.CHIBI_SCALE)
         cached = getattr(self, "_origin_profile_cache", None)
-        if cached is not None and cached[0] is raw_seed and cached[1:3] == (fallback, scale):
+        fit = getattr(self, "_stand_fit", None) if raw_seed is getattr(self, "raw_seed", None) else None
+        if cached is not None and cached[0] is raw_seed and cached[1:3] == (fallback, scale) and cached[4] == fit:
             return cached[3]
         profile = social_pose.body_origin_profile(raw_seed, seed_chibi=_chibi_mask(raw_seed) is True,
                                                   fallback=fallback, scale=scale)
-        self._origin_profile_cache = (raw_seed, fallback, scale, profile)
+        if fit:
+            profile = fit.profile(profile, scale)
+        self._origin_profile_cache = (raw_seed, fallback, scale, profile, fit)
         return profile
 
     def _chibi_rise(self, appearance):
-        if not getattr(self, "_chibi_seen", False):
+        if not getattr(self, "_chibi_seen", False) and not getattr(self, "_stand_fit", None):
             return 0.0
         wearing = _chibi_mask(appearance)
         return self._body_origin_profile().rise(wearing) if wearing is not None else 0.0
@@ -2715,11 +2686,14 @@ class PoseController(SeatTiltControllerMixin, threading.Thread):
     def _chibi_wire_body(self, body):
         """Translate once, using the mask in the same bytes as the outfit counter."""
         try:
-            if not getattr(self, "_chibi_seen", False):
+            fit = getattr(self, "_stand_fit", None)
+            if not getattr(self, "_chibi_seen", False) and not fit:
                 return body
-            wearing = _chibi_mask(body)
             committed = self.seed
-            actual = _chibi_mask(committed)
+            if getattr(self, "_chibi_seen", False):
+                wearing, actual = _chibi_mask(body), _chibi_mask(committed)
+            else:
+                wearing = actual = False
             if wearing is not None and actual is not None and wearing != actual:
                 # The engine can read a seed just before the command commits,
                 # and other pose owners may still hold a copy of the old base.
@@ -2735,9 +2709,15 @@ class PoseController(SeatTiltControllerMixin, threading.Thread):
                     or (social and social.get("kind") == "carry")):
                 # Real seated/carried/prop anchors are not standing offsets.
                 return body
-            dy = self._body_origin_profile().rise(wearing) if wearing is not None else 0.0
+            if wearing is None:
+                return body
+            profile = self._body_origin_profile()
+            dy = profile.rise(wearing)
+            coords = anim_pose.read(body) if dy or fit else None
+            if (fit and not social and not self.holding and self.motion is None and not self._hop_running()
+                    and not self._active_running() and social_pose.standing_frame(coords)):
+                body = social_pose.stand_height_frame(body, fit, profile.chibi if wearing else None)
             if dy:
-                coords = anim_pose.read(body)
                 body = anim_pose.write(body, oy=coords["oy"] + dy,
                                        ay=coords["ay"] + dy if "ay" in coords else None)
         except (KeyError, ValueError, TypeError) as exc:
@@ -2807,6 +2787,11 @@ class PoseController(SeatTiltControllerMixin, threading.Thread):
         self._air_failed_at = self._air_failed_target = None
         if getattr(self, "_active_offer", None) is not None:
             self._active_end("room_reset")
+        if saved is not None and self.social and self.social.get("kind") in ("hold", "carry"):
+            center = self.social.get("ground_center")
+            if self.social["kind"] == "carry" and center is not None:
+                saved["position"] = center
+            self._release_pending = (stand_guard.binding(self), saved["position"], center)
         self.event = self.motion = self.after_arrive = self.follow = self.candle = self.social = None
         self.sitting, self.holding, self.heading = None, False, None
         self.room_since = time.time()                  # 新房间：之前房间看到的座位不算
@@ -2879,11 +2864,14 @@ class PoseController(SeatTiltControllerMixin, threading.Thread):
                 except Exception:
                     pass
                 self._terrain_owned = False
-        try:
-            if not named and not self._grounded and tuple(self.position) == tuple(self.home):
+        # Cold-start only: the shipped skyterrain table is a small upward
+        # correction at the recorded spawn, not a standing point or an offset.
+        if (not named and not self._grounded and self.position == self.home
+                and self._seed_source != "relocate" and not self._release_pending):
+            try:
                 self._spawn_y_fix(why)
-        except Exception as exc:
-            self.log("spawn_y_fix_failed", error=str(exc)[:120])
+            except Exception as exc:
+                self.log("spawn_y_fix_failed", error=str(exc)[:120])
         self.log("pose_reset", why=why, map_id=self.map_id, variant=self.variant,
                  seed_source=self._seed_source, seed_origin=self._seed_origin(),
                  home=[round(v, 3) for v in self.home],
@@ -2923,7 +2911,7 @@ class PoseController(SeatTiltControllerMixin, threading.Thread):
         # just before the commit can still be corrected according to its mask.
         if not idle:
             o["post"] = self._safe_post
-        elif getattr(self, "_chibi_seen", False):
+        elif getattr(self, "_chibi_seen", False) or getattr(self, "_stand_fit", None):
             o["post"] = self._chibi_wire_body
         else:
             o.pop("post", None)
@@ -4403,8 +4391,10 @@ class PoseController(SeatTiltControllerMixin, threading.Thread):
         self.relink = None
         kind = r["kind"]
         self.motion = self.after_arrive = self.follow = self.candle = None
-        g = self.terrain_ground(there[0], there[2], there[1])
-        self.position = (there[0], g if g is not None else there[1], there[2])
+        p = stand_guard.support(self, (there[0], self._peer_y_as_own(theirs, there[1]), there[2]))
+        if p is not None:
+            self.position = p
+            stand_guard.save(self, p)
         social = social_pose.build(self.base, theirs, kind)
         self.social = {"kind": kind, "who": r["who"], "slot": theirs, "own": own, "since": time.monotonic()}
         self.hold_prev = None
@@ -6470,6 +6460,9 @@ class PoseController(SeatTiltControllerMixin, threading.Thread):
                 self.social["event"] = self.event
                 self.social["marker_expired"] = False
         else:
+            safe = stand_guard.support(self, self.position)
+            if safe is not None:
+                stand_guard.save(self, safe)
             self.social = {"kind": kind, "who": who, "slot": theirs, "own": own, "since": time.monotonic()}
             if kind == "hold":
                 self.hold_prev = None              # 牵手：_post 每帧贴着对方，不再用 follow 追
@@ -6565,7 +6558,7 @@ class PoseController(SeatTiltControllerMixin, threading.Thread):
                 self.log("social_hold_end")
             return self._passive_dance_tick(soc, now)
         o = self.tracker.origins.get(soc["slot"])
-        if soc["slot"] not in self.tracker.slots or o is None:
+        if self.tracker.slots.get(soc["slot"]) != soc["who"] or o is None:
             return self._end_social("partner_left")
         if time.monotonic() - soc["since"] > SOCIAL_MAX_SECONDS:
             return self._end_social("timeout")
@@ -6579,7 +6572,11 @@ class PoseController(SeatTiltControllerMixin, threading.Thread):
         if soc["kind"] == "hold":
             here = self.motion.pos(time.monotonic()) if self.motion else self.position
             if ((here[0] - o[0]) ** 2 + (here[2] - o[2]) ** 2) ** 0.5 > SOCIAL_LOST_DISTANCE:
+                import friend_warp_runtime
+                if friend_warp_runtime.defer_far(self, soc, here, o):
+                    return
                 return self._end_social("partner_far")
+            soc.pop("_warp_gap", None)
 
     def _end_social(self, why="release"):
         """结束牵手/背背：撤掉关系字段。背背下来时站到背人方旁边，并像真机一样发一次 AvatarTeleportRpc。"""
@@ -6591,27 +6588,30 @@ class PoseController(SeatTiltControllerMixin, threading.Thread):
         self.follow = None
         if soc["kind"] == "carry":
             o = self.tracker.origins.get(soc["slot"])
-            x, y, z = o[:3] if o is not None else self.position
-            h = self.heading if self.heading is not None else 0.0
-            import math
-            fx, fz = math.sin(math.radians(h)), math.cos(math.radians(h))
-            spot = (x - fx * 0.6, y, z - fz * 0.6)     # 落在背人方身后一点
-            g = self.terrain_ground(spot[0], spot[2], y)
-            if g is not None:
-                spot = (spot[0], g, spot[2])
-            self.position = spot
-            if LAST_EPOCH is not None:
-                social_accept.send_teleport(LAST_EPOCH, soc["own"], self._chibi_wire_position(spot), (fx, 0.0, fz))
+            spot = None
+            if (o is not None and self.tracker.slots.get(soc["slot"]) == soc["who"]
+                    and 0 <= time.time()-o[3] <= 1.0):
+                h = math.radians(self.heading or 0.)
+                fx, fz = math.sin(h), math.cos(h)
+                spot = stand_guard.beside(self, o, o[0]-fx*.6, o[2]-fz*.6, soc["slot"])
+            if spot is not None:
+                self.position = spot
+                stand_guard.save(self, spot)
+                if LAST_EPOCH is not None:
+                    social_accept.send_teleport(LAST_EPOCH, soc["own"], self._chibi_wire_position(spot), (fx, 0.0, fz))
+            else:
+                # Carried coordinates belong to the carrier, not to our ground motor.
+                self.position = soc.get("ground_center") or self.position
+            self._terrain_last_position = self.position
         if isinstance(self.event, _DanceLoop) and self.event is soc.get("event"):
             if soc.get("exit"):
                 self.event = self.event.inner
             else:
                 self.event = anim_pose.ClearEvent(self.event.stamp())
-        self._set_override(self.base)
         self.state = {"pose": "idle"}
-        # 2026-11-07 T20：social 结束补一次当前位置的高度校正。牵手/背/抱到达时
-        # 地形 worker 可能还没 ready；这里优先用落点 placement 的 wire y，ready
-        # 后再按真实地形选层，并且只改 y、不改 x/z。
+        self._set_override(self.base)
+        if soc["kind"] in ("hold", "carry"):
+            self._release_pending = (stand_guard.binding(self), tuple(self.position), soc.get("ground_center"))
         try:
             self._reground_position("social_end")
         except Exception as exc:
@@ -6658,6 +6658,13 @@ class PoseController(SeatTiltControllerMixin, threading.Thread):
             self._set_outfit(*pending)
 
     def _poll(self):
+        source = getattr(self, "_height_source", None)
+        if source and source.template and not self._hop_running():
+            previous, self._stand_fit = self._stand_fit, source.poll()
+            if not previous and self._stand_fit:
+                self._set_override(map_long_engine.POSE_OVERRIDE.get("seed") or self.base)
+        import friend_warp_runtime
+        friend_warp_runtime.poll(self)
         bridge = getattr(self, "_stance_bridge", None)
         if bridge is not None:
             bridge.poll(self._set_attitude)
@@ -6670,6 +6677,9 @@ class PoseController(SeatTiltControllerMixin, threading.Thread):
             return
         self.last_mtime = mtime
         cmd = json.loads(self.path.read_text(encoding="utf-8"))
+        if (source and source.template and cmd.get("pose") == "outfit"
+                and mtime < self._stance_boot_ns and isinstance(cmd.get("outfit"), dict)):
+            cmd["outfit"] = {k: v for k, v in cmd["outfit"].items() if k not in ("height", "scale")}
         if cmd.get("pose") in ("attitude", "voice", "shout", "desktop_voice") and mtime < getattr(self, "_stance_boot_ns", 0):
             return  # A previous generation's one-shot command is not a new preference.
         if "desktop_room" in cmd:

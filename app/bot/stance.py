@@ -84,6 +84,8 @@ def set_checked(value, account_id, valid):
             raise RuntimeError("outfit_mismatch")
         if any(after.get(k) != before.get(k) for k, _ in O.OUTFIT_SLOTS):
             raise RuntimeError("outfit_changed")
+        import stand_height
+        stand_height.remember(xg_account.state_dir(account_id), after)
 
 
 def set_stance(value):
@@ -105,6 +107,8 @@ def _set_legacy(value, account):
     new["attitude"] = int(value)   # 要发整数（发字符串 "3" 服务器回 ok 但不改；读回来是字符串）
     resp = c.post(O.P_SET_OUTFIT, {"outfit": new})   # 要包一层 outfit（不包 404）
     _r2, after = current(c)
+    import stand_height
+    stand_height.remember(xg_account.state_dir(account), after)
     return {"backup": str(bk), "before": o.get("attitude"), "after": after.get("attitude") if after else None,
             "resp": str(resp)[:200], "slots_same": all(after.get(k) == o.get(k) for k, _ in O.OUTFIT_SLOTS) if after else None}
 

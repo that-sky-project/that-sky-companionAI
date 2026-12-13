@@ -1,7 +1,7 @@
 {
   "base_version": "1.0.5",
-  "release": "1.0.5-desktop-ui.10.2-terrainfix.31",
-  "client_revision": "r10.2-terrainfix.31",
+  "release": "1.0.5-desktop-ui.10.2-terrainfix.32",
+  "client_revision": "r10.2-terrainfix.32",
   "frontend": "Twilight cloud-sea redesign (night/dawn themes, starfield, motion layer) over preserved r9 controls and APIs",
   "baseline_source_commit": "78f1d73e7b3e73b3f32d0d706405346dc196c590",
   "current_revision_verification": {
@@ -10,10 +10,10 @@
     "external_services_used": false,
     "published": false,
     "source_tests_status": "completed_with_skips",
-    "source_unittest_cases_run": 1226,
-    "source_unittest_cases_passed": 1224,
+    "source_unittest_cases_run": 1281,
+    "source_unittest_cases_passed": 1275,
     "source_unittest_cases_failed": 0,
-    "source_unittest_cases_skipped": 2,
+    "source_unittest_cases_skipped": 6,
     "candidate_live_game_retested": false,
     "backend_smoke_passed": false,
     "exe_host_rebuilt": false,
@@ -1637,6 +1637,22 @@
       "failing_modules": []
     },
     "summary": "开局数据下载重做：GitHub 自动下载+夸克手动放入+服务器续传；修第四步卡住无进度无报错",
+    "finished_by": "Codex + Claude",
+    "deployed": false,
+    "published": false
+  },
+  "terrainfix.32": {
+    "date": "2026-12-14",
+    "release": "1.0.5-desktop-ui.10.2-terrainfix.32",
+    "tests": {
+      "modules": 1,
+      "run": 1281,
+      "failed": 0,
+      "skipped": 6,
+      "passed": 1275,
+      "failing_modules": []
+    },
+    "summary": "修复牵手时掉到地图底下、主人过门没跟上；站姿按账号身高调整，不再屈膝；牵手飞行时跟着主人的高度",
     "finished_by": "Codex + Claude",
     "deployed": false,
     "published": false

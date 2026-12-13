@@ -1264,6 +1264,23 @@ if (document.readyState === "loading") {
     } catch(e) {message(e);} finally {writing=false;}
   });
   el('stop').addEventListener('click', () => api('actions/stop',{}).then(d=>note(d.message)).catch(message));
+  let warpTicket = '', warpRoom = '', warpDeadline = 0;
+  const warp = document.createElement('button');
+  warp.type = 'button'; warp.className = 'btn btn-small';
+  warp.textContent = '同图传送到主人身边并牵手';
+  warp.hidden = true;
+  el('stop').after?.(warp);
+  warp.addEventListener('click', async () => {
+    if (warpTicket) return;
+    warp.disabled = true;
+    try {
+      const r = await api('actions/friend-warp', {});
+      warpTicket = r.request_id;
+      warpRoom = r.room;
+      warpDeadline = Date.now() + 30000;
+      note(r.message);
+    } catch (e) { warp.disabled = false; message(e); }
+  });
   function voiceButton(v) {
     const b=button(el('voices'),v.name+(v.owned===false?'（未解锁）':v.owned===null?'（解锁状态未知）':''));
     const fire=async loud=>{
@@ -1313,6 +1330,17 @@ if (document.readyState === "loading") {
       for(const b of el('stances').children)selected(b, s.online && Number(b.dataset.sid)===s.attitude);
       for(const b of el('emotes').children)selected(b, s.online && b.dataset.name===s.active_emote &&
         (s.active_level==null || Number(b.dataset.level)===s.active_level));
+      warp.hidden = !s.warp_enabled;
+      if (warpTicket) {
+        if (s.warp_result?.request_id === warpTicket && !s.warp_result.pending) {
+          note(s.warp_result.message);
+          warpTicket = '';
+        } else if (!s.online || s.room !== warpRoom || Date.now() > warpDeadline) {
+          note('未收到本次传送确认，可能已换房或超时。');
+          warpTicket = '';
+        }
+        warp.disabled = !!warpTicket;
+      }
       if(voiceTicket && s.voice_result?.request_id===voiceTicket){note(s.voice_result.message);voiceTicket='';}
       else if(voiceTicket && (!s.online || Date.now()>deadline)){note('未收到房间叫声确认');voiceTicket='';}
       if(stanceTicket){

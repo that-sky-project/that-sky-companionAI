@@ -87,7 +87,10 @@ def menu():
 
 def state_payload(s):
     import solo_emotes
+    import friend_warp_runtime
     return dict(ok=True, online=bool(s), room=s.get("desktop_room"), attitude=s.get("attitude"),
+                warp_enabled=friend_warp_runtime.enabled(),
+                warp_result=friend_warp_runtime.receipt(xg_paths.CONTROL, s.get("desktop_room")),
                 voice_result=s.get("desktop_voice_result"), **solo_emotes.public_state(s))
 
 
@@ -110,6 +113,12 @@ def write_route(route, data):
         if set(data) != {"mode"} or data["mode"] not in ("off", "lit", "unlit"):
             return failure("bad_mode", "只接受 mode：off、unlit 或 lit", 400)
         return 200, {"ok": True, "mode": candle_flag.set_mode(data["mode"])}
+    if route == "/api/actions/friend-warp":
+        if data != {}:
+            return failure("invalid_request", "同图传送不接受目标或坐标参数", 400)
+        import friend_warp_runtime
+        result = friend_warp_runtime.submit(xg_paths.CONTROL, live_state())
+        return (202 if result["ok"] else 409), result
     if route == "/api/stance":
         if set(data) != {"id"}:
             return stance_runtime.error("bad_stance", 400)
