@@ -1,7 +1,7 @@
 {
   "base_version": "1.0.5",
-  "release": "1.0.5-desktop-ui.10.2-terrainfix.32",
-  "client_revision": "r10.2-terrainfix.32",
+  "release": "1.0.5-desktop-ui.10.2-terrainfix.33",
+  "client_revision": "r10.2-terrainfix.33",
   "frontend": "Twilight cloud-sea redesign (night/dawn themes, starfield, motion layer) over preserved r9 controls and APIs",
   "baseline_source_commit": "78f1d73e7b3e73b3f32d0d706405346dc196c590",
   "current_revision_verification": {
@@ -10,8 +10,8 @@
     "external_services_used": false,
     "published": false,
     "source_tests_status": "completed_with_skips",
-    "source_unittest_cases_run": 1281,
-    "source_unittest_cases_passed": 1275,
+    "source_unittest_cases_run": 1283,
+    "source_unittest_cases_passed": 1277,
     "source_unittest_cases_failed": 0,
     "source_unittest_cases_skipped": 6,
     "candidate_live_game_retested": false,
@@ -1653,6 +1653,22 @@
       "failing_modules": []
     },
     "summary": "修复牵手时掉到地图底下、主人过门没跟上；站姿按账号身高调整，不再屈膝；牵手飞行时跟着主人的高度",
+    "finished_by": "Codex + Claude",
+    "deployed": false,
+    "published": false
+  },
+  "terrainfix.33": {
+    "date": "2026-12-14",
+    "release": "1.0.5-desktop-ui.10.2-terrainfix.33",
+    "tests": {
+      "modules": 1,
+      "run": 1283,
+      "failed": 0,
+      "skipped": 6,
+      "passed": 1277,
+      "failing_modules": []
+    },
+    "summary": "Clean up old data automatically for every account and by one button",
     "finished_by": "Codex + Claude",
     "deployed": false,
     "published": false

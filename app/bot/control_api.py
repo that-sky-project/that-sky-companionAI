@@ -97,6 +97,9 @@ def _terrain_jobs():
         return _TERRAIN_JOBS
 
 
+STARTER_REQUIRED = "这个游戏号还没换成最新的开局数据，或地形没下载完。请到“安装与资源”把开局数据准备好，再上线。"
+
+
 def _retired_resource_route(path):
     normalized = path.rstrip("/")
     roots = ("/api/capture", "/api/wizard/capture", "/api/wizard/mumu", "/api/wizard/apk",
@@ -981,6 +984,16 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply(409, {"ok": False, "message": "请先下线，并等待当前开局数据任务结束。"})
                 result = starter_bundle.action(verb, data)
                 return self.reply(200 if result.get("ok") else 409, result)
+            if api == "/api/old-data":
+                import starter_cleanup
+                import starter_setup
+                if not consent_ok():
+                    return self.reply(409, {"ok": False, "code": "risk_required", "message": wizard.RISK_REQUIRED})
+                r = starter_cleanup.manual(xg_paths.DATA, starter_setup.account_snapshot() or (),
+                                           data.get("action"), data.get("confirm"),
+                                           current_game=xg_paths.GAME_VERSION,
+                                           busy=lambda: _cleanup_online() or _cleanup_busy())
+                return self.reply(200 if r.get("ok") else 409, r)
             if api == "/api/wizard/starter/start":
                 import starter_setup
                 if _cleanup_online() or _cleanup_busy():
@@ -1006,7 +1019,7 @@ class Handler(BaseHTTPRequestHandler):
                 if starter_setup.busy():
                     return self.reply(409, {"ok": False, "message": "开局数据正在准备，请等待完成后再上线。"})
                 if starter_setup.blocks_online(xg_account.active_id()):
-                    return self.reply(409, {"ok": False, "message": "地图地形还没下载完。请到设置向导的“准备开局数据”继续下载，下完再上线。"})
+                    return self.reply(409, {"ok": False, "message": STARTER_REQUIRED})
                 target = int(data.get("map") or xg_runtime.HOME)
                 try:
                     m = go_map(target)
@@ -1070,6 +1083,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200, {"ok": True, "port": port_now,
                                         "message": "后台正在重启（端口 %d），3 秒后自动刷新页面" % port_now})
             if api == "/restart":
+                import starter_setup
+                if starter_setup.blocks_online(xg_account.active_id()):
+                    return self.reply(409, {"ok": False, "message": STARTER_REQUIRED})
                 cur = status()
                 target = int(data.get("map") or cur["map"] or xg_runtime.HOME)
                 stop_little_light()

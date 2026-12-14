@@ -186,6 +186,25 @@ def _generation(data, account, user_uuid):
     return bootstrap.generation(data, account, user_uuid)
 
 
+def _ready(root, account, user_uuid):
+    """新数据已按当前下载包逐号校验过（不要求这个号已经上过线）。"""
+    try:
+        return bool(_name(_generation(root, account, user_uuid), HEX))
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+        return False
+
+
+class _Tally:
+    """按类别累计字节；dry=True 时只统计，_target 不删任何东西。"""
+
+    def __init__(self, dry=False):
+        self.dry, self.counts = dry, {}
+
+    def __call__(self, category, size):
+        if type(size) is int and size > 0:
+            self.counts[category] = self.counts.get(category, 0) + size
+
+
 def _binding(user_uuid):
     from qfsky.join0167_profile import account_binding
     return account_binding(user_uuid)
@@ -242,6 +261,11 @@ def _target(root, relative, category, add, busy, *, accept=None, last=None, hard
         return True
     except (OSError, ValueError):
         return False
+    if getattr(add, "dry", False):
+        for path, before in snapshots:
+            # 同一份文件有多个硬链接时只算一次，别把能腾出的空间报大了。
+            add(category, before.st_size // max(1, before.st_nlink))
+        return True
     snapshots.sort(key=lambda entry: entry[0].name == last)
     for path, before in snapshots:
         if busy():
@@ -348,7 +372,10 @@ def _retire_account(root, account, user_uuid, add, busy):
                 done = _target(root, record, "recordings", add, busy, accept=_record_file, last="record.json") and done
             done = _target(root, rel / "catalog", "old_catalogs", add, busy, accept=_catalog_file) and done
             done = _target(root, rel / "starter-record", "old_catalogs", add, busy, accept=_record_file) and done
-            if done and _names(root, rel) == ("receipt.json",):
+            if getattr(add, "dry", False):
+                if done:
+                    add("old_catalogs", _under(root, rel / "receipt.json").lstat().st_size)
+            elif done and _names(root, rel) == ("receipt.json",):
                 _target(root, rel, "old_catalogs", add, busy, accept=lambda n, d: not d and n == "receipt.json")
         except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError):
             continue
@@ -401,7 +428,9 @@ def _purge_trash(root, add, busy):
         return
     service = CleanupService(root, is_online=busy, is_busy=busy)
     preview = service.purge_preview()
-    if preview.get("ok") and not busy():
+    if preview.get("ok") and getattr(add, "dry", False):
+        add("old_trash", preview.get("total_bytes", 0))
+    elif preview.get("ok") and not busy():
         purged = service.purge(preview["plan_id"], confirm=True)
         if purged.get("ok"):
             add("old_trash", preview.get("total_bytes", 0))
@@ -423,8 +452,13 @@ def _expire_logs(root, now, add, busy):
                 _target(root, p, category, add, busy, accept=lambda n, d: n == "." and not d)
 
 
-def sweep(data, accounts, *, current_game, busy, now=time.time, throttle=True):
-    """Offline only; any unknown or protected path is retained. Call under API lock."""
+def sweep(data, accounts, *, current_game, busy, now=time.time, throttle=True, manual=False, dry=False):
+    """Offline only; any unknown or protected path is retained. Call under API lock.
+
+    自动清理：至少一个号用当前这批新数据真正进过房（证明本机能用），此后凡是新数据校验通过的号
+    都清旧录图；全部号都校验通过才清共用的旧地形/安装包，不必等每个号都上线。
+    manual=True：哥哥或用户在界面上确认过，不再要求进过房；dry=True 只统计不删除。
+    """
     next_check = 0.0
     busy_result = True
 
@@ -445,13 +479,13 @@ def sweep(data, accounts, *, current_game, busy, now=time.time, throttle=True):
         return status(data)
     slot = str(Path(os.path.abspath(data)))
     clock = now()
-    if throttle and clock - _LAST.get(slot, float("-inf")) < _SWEEP_INTERVAL:
+    if throttle and not manual and clock - _LAST.get(slot, float("-inf")) < _SWEEP_INTERVAL:
         return status(data)
-    _LAST[slot] = clock
-    counts = {}
-    def add(category, size):
-        if type(size) is int and size > 0:
-            counts[category] = counts.get(category, 0) + size
+    if not manual:
+        _LAST[slot] = clock
+    add = _Tally(dry)
+    counts = add.counts
+    reason = "cleanup_not_ready"
     try:
         accounts = tuple(accounts)
         if (not accounts or len(accounts) > 500 or
@@ -466,7 +500,11 @@ def sweep(data, accounts, *, current_game, busy, now=time.time, throttle=True):
             return status(data)
         with pack_download._writer(pack_root):
             packs, kept_blobs = _pack_state(data)
-            used = [(a, u) for a, u in accounts if _used(data, a, u, packs)]
+            ready = [(a, u) for a, u in accounts if _ready(data, a, u)]
+            proven = manual or any(_used(data, a, u, packs) for a, u in ready)
+            used = ready if proven else []
+            if manual and len(ready) != len(accounts):
+                return {"ok": False, "code": reason}
             if not used or blocked() or _pack_state(data, verify_files=True) != (packs, kept_blobs):
                 return status(data)
             for a, u in used:
@@ -476,8 +514,11 @@ def sweep(data, accounts, *, current_game, busy, now=time.time, throttle=True):
             if len(used) == len(accounts) and not blocked():
                 _shared(data, current_game, kept_blobs, clock, add, blocked)
                 _expire_logs(data, clock, add, blocked)
+            reason = "" if not blocked() else "cleanup_busy"
     except (OSError, ValueError, TypeError, KeyError, RuntimeError):
         pass
+    if dry:
+        return {"ok": not reason, "code": reason, "bytes": sum(counts.values()), "categories": dict(counts)}
     if counts:
         try:
             total = status(data)["freedBytes"] + sum(counts.values())
@@ -486,4 +527,31 @@ def sweep(data, accounts, *, current_game, busy, now=time.time, throttle=True):
             _write(data, STATE, {"freedBytes": total, "lastBytesByCategory": counts})
         except (OSError, ValueError, TypeError):
             pass
+    if manual:
+        return {"ok": not reason, "code": reason, "bytes": sum(counts.values()), "categories": dict(counts),
+                **status(data)}
     return status(data)
+
+
+_MANUAL = {"cleanup_not_ready": "还有游戏号没准备好最新的开局数据。请先完成上面的“开局数据与地形”，再清理。",
+           "cleanup_busy": "小光在线或正在处理数据，这次没有清完。请让小光下线后再试。"}
+_LABELS = (("old_terrain", "旧版本地形"), ("apk", "旧安装包"), ("recordings", "旧版本机数据"), ("old_catalogs", "旧地图目录"),
+           ("obsolete_packs", "过期下载包"), ("old_trash", "旧回收区"), ("expired_downloads", "下载残留"),
+           ("expired_captures", "旧运行记录"), ("expired_logs", "旧日志"), ("native", "旧组件"))
+
+
+def manual(data, accounts, action, confirm, *, current_game, busy, now=time.time):
+    """界面按钮：preview 只统计；clean 必须带 confirm=True。"""
+    if action not in ("preview", "clean") or action == "clean" and confirm is not True:
+        return {"ok": False, "code": "cleanup_confirm", "message": "请先查看可以清理多少，再确认清理。"}
+    if busy():
+        return {"ok": False, "code": "cleanup_busy", "message": "请先让小光下线，并等待当前资源任务结束。"}
+    result = sweep(data, accounts, current_game=current_game, busy=busy, now=now,
+                   manual=True, dry=action == "preview")
+    if "code" not in result:  # sweep 的早退分支只返回累计值
+        result = {"ok": False, "code": "cleanup_not_ready"}
+    sizes = result.pop("categories", {})
+    result["items"] = [{"label": label, "bytes": sizes[key]} for key, label in _LABELS if sizes.get(key)]
+    if not result["ok"]:
+        result["message"] = _MANUAL.get(result["code"], _MANUAL["cleanup_not_ready"])
+    return result

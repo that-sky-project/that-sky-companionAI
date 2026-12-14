@@ -109,10 +109,10 @@ def all_ready(accounts=None):
 
 
 def blocks_online(identity):
-    """Keep legacy fallback during migration; downloaded profiles need all terrain."""
+    """所有号都只用下载的最新数据：没换好数据（还在用老录图）或地形不全都不上线。"""
     row = xg_account.account_by_id(identity) or {}
-    return bool(row.get("user_uuid") and bootstrap.is_bound(xg_paths.DATA, identity, row["user_uuid"])
-                and not terrain_complete())
+    return bool(row.get("user_uuid") and not (
+        bootstrap.is_bound(xg_paths.DATA, identity, row["user_uuid"]) and terrain_complete()))
 
 
 def _clock(seconds):

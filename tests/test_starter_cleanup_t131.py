@@ -108,12 +108,55 @@ class StarterCleanupTests(unittest.TestCase):
             ready.assert_any_call(self.root, *ACCOUNT_A, 'e' * 64)
         self.assertTrue(all(p.exists() for p in self.old_alpha))
 
-    def test_only_confirmed_account_retires_while_shared_waits(self):
+    def not_ready(self, name):
+        real = cleanup._generation
+        def generation(root, a, u):
+            return None if a == name else real(root, a, u)
+        return patch.object(cleanup, "_generation", generation)
+
+    def manual(self, action, confirm=None, busy=lambda: False):
+        return cleanup.manual(self.root, (ACCOUNT_A, ACCOUNT_B), action, confirm,
+                              current_game=GAME, busy=busy, now=lambda: CLOCK)
+
+    def test_one_used_account_proves_new_data_for_every_ready_account(self):
+        # 多账号：只有一个号上过线，其他号的新数据也校验通过 → 全部清掉，不用每个号都上线。
         self.assertTrue(self.use(ACCOUNT_A, CAT_A))
         self.assertGreater(self.run_cleanup()["freedBytes"], 0)
-        self.assertTrue(all(not p.exists() for p in self.old_alpha))
+        self.assertTrue(all(not p.exists() for p in self.old_alpha + self.old_beta))
+        self.assertFalse(self.old_terrain.exists())
+
+    def test_account_without_verified_new_data_keeps_its_data_and_shared(self):
+        self.assertTrue(self.use(ACCOUNT_A, CAT_A))
+        with self.not_ready("beta"):
+            self.run_cleanup()
+            self.assertTrue(all(not p.exists() for p in self.old_alpha))
+            self.assertTrue(all(p.exists() for p in self.old_beta))
+            self.assertTrue(self.old_terrain.exists())
+            for action in ("preview", "clean"):
+                result = self.manual(action, True)
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["code"], "cleanup_not_ready")
         self.assertTrue(all(p.exists() for p in self.old_beta))
+
+    def test_manual_preview_deletes_nothing_and_matches_clean(self):
+        self.sample("gamedata-packs/download.lock", b"")
+        before = sorted(str(p) for p in self.root.rglob("*") if p.is_file())
+        preview = self.manual("preview")
+        self.assertTrue(preview["ok"], preview)
+        self.assertGreater(preview["bytes"], 0)
+        self.assertEqual(before, sorted(str(p) for p in self.root.rglob("*") if p.is_file()))
+        self.assertIn("旧版本机数据", [i["label"] for i in preview["items"]])
+        self.assertEqual(self.manual("clean")["code"], "cleanup_confirm")
+        self.assertEqual(self.manual("clean", True, busy=lambda: True)["code"], "cleanup_busy")
         self.assertTrue(self.old_terrain.exists())
+        done = self.manual("clean", True)
+        self.assertTrue(done["ok"], done)
+        self.assertEqual(done["bytes"], preview["bytes"])
+        self.assertEqual(done["freedBytes"], done["bytes"])
+        self.assertFalse(self.old_terrain.exists())
+        self.assertTrue(all(not p.exists() for p in self.old_alpha + self.old_beta))
+        self.assertTrue(self.held.is_dir())
+        self.assertEqual(self.manual("preview")["bytes"], 0)
 
     def test_all_accounts_then_old_data_and_never_keep_list(self):
         keep = [self.sample(x) for x in (
@@ -157,10 +200,7 @@ class StarterCleanupTests(unittest.TestCase):
         self.assertEqual(self.run_cleanup()["freedBytes"], 0)
         self.assertTrue(self.held.is_dir())
         self.assertTrue(old_partial.is_file())
-        self.assertTrue(self.use(ACCOUNT_A, CAT_A))
-        self.run_cleanup()
-        self.assertTrue(self.held.is_dir())
-        self.assertTrue(self.use(ACCOUNT_B, CAT_B))
+        self.assertTrue(self.use(ACCOUNT_A, CAT_A))  # 新包要至少有一个号真正用过，旧包才删
         self.run_cleanup()
         self.assertFalse(self.held.exists())
         self.assertFalse(old_partial.exists())
@@ -215,7 +255,8 @@ class StarterCleanupTests(unittest.TestCase):
         folder = self.root / "trash" / moved["batch_id"]
         self.assertTrue(folder.is_dir())
         self.assertTrue(self.use(ACCOUNT_A, CAT_A))
-        self.run_cleanup()
+        with self.not_ready("beta"):
+            self.run_cleanup()
         self.assertTrue(folder.is_dir())
         self.assertTrue(self.use(ACCOUNT_B, CAT_B))
         self.run_cleanup()

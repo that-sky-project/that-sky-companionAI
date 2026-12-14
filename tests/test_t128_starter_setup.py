@@ -65,7 +65,7 @@ class StarterSetupTests(unittest.TestCase):
             self.verified.return_value = True
             self.assertTrue(setup.plan()["existing"])
             bound.return_value = False; self.complete.return_value = False
-            self.assertFalse(setup.blocks_online(self.user[0]))  # 自己录图的号不受影响
+            self.assertTrue(setup.blocks_online(self.user[0]))  # 还在用老录图的号要先换成下载的数据
 
     def test_size_and_confirmation_are_bound_to_account_and_single_use(self):
         plan = setup.plan()

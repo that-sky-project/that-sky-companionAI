@@ -99,7 +99,7 @@
 // RESOURCE_WORKFLOW_MODEL_BEGIN
 const parity = {personas:[],active:null,editing:null,dirty:false,loaded:false,friends:[],aiDirty:false,aiHydrated:false,prefixDirty:false,loading:null,confirm:null,resourceTimer:null,logTimer:null,resourceBusy:false,resourceLoading:null,starter:null,offer:null};
 function parityMsg(id,text,bad=false){const n=byId(id);if(n){n.textContent=text||'';n.classList.toggle('is-error',bad);n.setAttribute('role',bad?'alert':'status');}}
-async function parityApi(path,body){const duration=(path.endsWith('/wizard/starter/plan')||path.endsWith('/wizard/starter'))?8000:path.endsWith('/chat/restart')||path.endsWith('/ai/models')||path.endsWith('/ai/test')?120000:path.endsWith('/renew')?210000:30000;const r=await request(path,body===undefined?{timeoutMs:duration}:{method:'POST',body,timeoutMs:duration});if(r.ok===false)throw new ApiError(messageFrom(r,'操作没有完成。'),200,r);return r;}
+async function parityApi(path,body){const duration=path==='/api/old-data'?600000:(path.endsWith('/wizard/starter/plan')||path.endsWith('/wizard/starter'))?8000:path.endsWith('/chat/restart')||path.endsWith('/ai/models')||path.endsWith('/ai/test')?120000:path.endsWith('/renew')?210000:30000;const r=await request(path,body===undefined?{timeoutMs:duration}:{method:'POST',body,timeoutMs:duration});if(r.ok===false)throw new ApiError(messageFrom(r,'操作没有完成。'),200,r);return r;}
 
 function parityConfirm(title,text){if(parity.confirm)return Promise.resolve(false);return new Promise(resolve=>{parity.confirm=resolve;setText('parity-confirm-title',title);setText('parity-confirm-copy',text);openDialog(byId('parity-confirm-dialog'));});}
 function parityConfirmDone(yes){const resolve=parity.confirm;parity.confirm=null;closeDialog(byId('parity-confirm-dialog'));if(resolve)resolve(yes);}
@@ -135,13 +135,18 @@ function mountParity(){
   const resources=`<section class="page" id="page-resources" aria-labelledby="resources-title" hidden>
     <div class="page-head"><div class="page-heading"><p class="eyebrow">安装与资源</p><h1 id="resources-title">安装与资源</h1></div><button class="btn" id="resources-refresh" type="button">刷新状态</button></div>
     ${parityCard('开局数据与地形',`
-      <p class="mini-note">全部地形通过校验后，为本机每个游戏号准备开局数据。验证成功才会切换；各游戏号使用新数据成功进房前，其旧数据会保留。</p>
+      <p class="mini-note">全部地形通过校验后，为本机每个游戏号准备开局数据。验证成功才会切换，之后只用这份最新数据。</p>
       <p id="resource-starter-state" class="mini-note parity-feedback" role="status">正在读取…</p>
       <p id="resource-starter-size" class="mini-note" role="status"></p>
       <progress class="resource-progress" id="resource-starter-progress" max="100" aria-label="开局数据下载进度" hidden></progress>
       <div class="action-row"><button class="btn" id="resource-starter-plan" type="button">从小光服务器下载（较慢）</button><button class="btn btn-primary" id="resource-starter-start" type="button" hidden>确认下载</button><button class="btn" id="resource-starter-cancel" type="button" hidden>取消下载</button><a class="btn btn-quiet" href="/wizard#starter">准备开局数据</a></div>
       <p id="resources-feedback" class="parity-feedback" role="status" aria-live="polite"></p>
-      <p id="resource-cleanup-freed" class="mini-note" role="status" hidden></p>`)}
+`)}
+    ${parityCard('清理旧数据',`
+      <p class="mini-note">清掉旧版本留下的本机数据、地形和安装包，小光只用最新下载的数据。账号、AI 设置、人设、聊天记忆和主人设置都不会动。平时也会自动清理。</p>
+      <p id="resource-cleanup-freed" class="mini-note" role="status" hidden></p>
+      <div class="action-row"><button class="btn" id="old-data-preview" type="button">看看能清多少</button><button class="btn btn-primary" id="old-data-clean" type="button" hidden>确认清理</button></div>
+      <p id="old-data-feedback" class="parity-feedback" role="status" aria-live="polite"></p>`)}
     </section>`;
   document.querySelector('main').insertAdjacentHTML('beforeend',resources);
   const mapsNav=document.querySelector('[data-page="maps"]');const nav=mapsNav.cloneNode(true);nav.dataset.page='resources';nav.removeAttribute('aria-current');nav.classList.remove('is-active');nav.querySelector('span:last-child').textContent='安装与资源';mapsNav.after(nav);
@@ -270,7 +275,7 @@ function renderResources() {
   else bar.value = task.running ? Math.max(0, Math.min(99, 100 * task.bytes / task.total)) : 100;
   const freed = parity.summary?.resourceCleanup?.freedBytes;
   byId('resource-cleanup-freed').hidden = !Number.isSafeInteger(freed) || freed <= 0;
-  setText('resource-cleanup-freed', byId('resource-cleanup-freed').hidden ? '' : '自动清理：已释放 ' + resourceSize(freed), '');
+  setText('resource-cleanup-freed', byId('resource-cleanup-freed').hidden ? '' : '累计已释放 ' + resourceSize(freed), '');
   syncResourceButtons();
 }
 async function loadResources() {
@@ -308,6 +313,19 @@ async function loadResources() {
       parity.resourceTimer = window.setTimeout(loadResources, parity.starter?.running || parity.resourcePollFailed ? 1000 : 3000);
   });
   return parity.resourceLoading;
+}
+async function oldDataAction(action) {
+  const clean = byId('old-data-clean');
+  clean.hidden = true;
+  parityMsg('old-data-feedback', action === 'clean' ? '正在清理，文件多时要等一会儿…' : '正在统计…');
+  try {
+    const r = await parityApi('/api/old-data', {action, confirm: action === 'clean'});
+    const list = r.items.map(i => i.label + ' ' + resourceSize(i.bytes)).join('、');
+    if (action === 'clean') parityMsg('old-data-feedback', r.bytes ? '清理完成，释放了 ' + resourceSize(r.bytes) + '（' + list + '）。' : '没有需要清理的旧数据。');
+    else if (!r.bytes) parityMsg('old-data-feedback', '没有需要清理的旧数据。');
+    else { parityMsg('old-data-feedback', '可以释放约 ' + resourceSize(r.bytes) + '：' + list + '。清理后不能恢复。'); clean.hidden = false; }
+    if (action === 'clean') loadResources();
+  } catch (error) { parityMsg('old-data-feedback', friendlyError(error), true); }
 }
 async function resourceAction(action) {
   if (parity.resourceBusy) return;
@@ -386,6 +404,8 @@ function wireParity(){
  parityButton('resource-starter-plan',()=>resourceAction('plan'));
  parityButton('resource-starter-start',()=>resourceAction('start'));
  parityButton('resource-starter-cancel',()=>resourceAction('cancel'));
+ parityButton('old-data-preview',()=>oldDataAction('preview'));
+ parityButton('old-data-clean',()=>oldDataAction('clean'));
  byId('settings-autostart').addEventListener('change',()=>{byId('settings-autostart').dataset.dirty='1';});
  parityButton('settings-autostart-save',async()=>{
    const box=byId('settings-autostart');
