@@ -8,7 +8,17 @@ img{vertical-align:middle;border-radius:8px;margin-right:.5em}button,select{marg
 p{margin:.5em 0}#result{min-height:1.5em}fieldset{min-width:0;border:0;border-top:1px solid var(--stroke-2);margin:1em 0 0;padding:.6em 0}legend{font-weight:600;padding-right:.5em}select{max-width:100%}.speed-note{color:var(--muted);font-size:.9em}
 </style></head><body><main>
 <h1>特殊动作</h1><p>“坐姿”在原地坐下或躺下，不会去找椅子。小游戏由小光根据当前房间处理。</p>
-<div id="menu"></div><p id="result" role="status" aria-live="polite"></p><a class="btn btn-quiet" href="/desktop">返回桌面控制台</a></main>
+<div id="menu"></div><p id="result" role="status" aria-live="polite"></p>
+<section aria-labelledby="games-title">
+<h2 id="games-title">小游戏设置</h2>
+<p class="speed-note">掰手腕和躲猫猫共用。每次只陪一位玩家，主人可以随时结束或接替。</p>
+<label class="parity-check"><input type="checkbox" name="allow_others" disabled>允许其他玩家和小光玩小游戏<span></span></label>
+<label class="parity-check"><input type="checkbox" name="autojoin" disabled>自动加入附近玩家的小游戏邀请<span></span></label>
+<p class="speed-note">关闭「允许其他玩家」后，只接受主人的指令和邀请。</p>
+<button type="button" class="btn btn-quiet" id="games-refresh">重新读取</button>
+<p id="games-status" role="status" aria-live="polite"></p>
+</section>
+<a class="btn btn-quiet" href="/desktop">返回桌面控制台</a></main>
 <script>
 'use strict';
 const pane=document.querySelector('#menu'),statusBox=document.querySelector('#result'),api='/api/special-actions';
@@ -22,6 +32,36 @@ function button(parent,label,action,data,enabled){
  const b=document.createElement('button');b.type='button';b.className='btn btn-quiet';b.textContent=label;b.disabled=!enabled;
  b.onclick=()=>call(action,data);parent.append(b);
 }
+function gameSettings(){
+ const boxes=document.querySelectorAll('input[name="allow_others"],input[name="autojoin"]');
+ const refresh=document.querySelector('#games-refresh'),notice=document.querySelector('#games-status');
+ async function request(changed){
+  if(refresh.disabled)return;
+  refresh.disabled=true;
+  for(const box of boxes)box.disabled=true;
+  notice.textContent=changed?'正在保存…':'正在读取小游戏设置…';
+  try{
+   const opts={method:changed?'POST':'GET',credentials:'same-origin',cache:'no-store'};
+   if(changed){opts.headers={'Content-Type':'application/json'};opts.body=JSON.stringify({[changed.name]:changed.checked});}
+   const r=await fetch(api+'/settings',opts),d=await r.json();
+   if(!r.ok||!d.ok)throw Error(d.message||d.error||('HTTP '+r.status));
+   for(const box of boxes){
+    const key=box.name,source=d.source&&d.source[key];
+    if(typeof d[key]!=='boolean'||!['file','default','env','invalid'].includes(source))throw Error('开关数据无效');
+    box.checked=d[key];box.disabled=source==='env';
+    box.nextElementSibling.textContent=source==='env'?'（由环境变量指定）':source==='invalid'?'（文件异常，暂时关闭）':'';
+   }
+   notice.textContent=changed&&d.source[changed.name]==='file'?'已保存。':'';
+  }catch(e){
+   for(const box of boxes)box.disabled=true;
+   notice.textContent=(changed?'保存未确认：':'读取失败：')+(e.message||'本地接口无响应')+'。请重新读取。';
+  }finally{refresh.disabled=false;}
+ }
+ for(const box of boxes)box.onchange=()=>request(box);
+ refresh.onclick=()=>request();
+ request();
+}
+gameSettings();
 function speedControls(card){
  const el=(tag,text='')=>{const e=document.createElement(tag);e.textContent=text;return e;};
  const wrap=el('fieldset'),current=el('p'),select=el('select'),label=el('label','档位：');

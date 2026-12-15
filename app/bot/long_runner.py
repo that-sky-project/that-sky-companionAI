@@ -551,6 +551,14 @@ def main():
         log("capture_start", dir=str(cap))
 
     pose_ctl = tracker = None
+    if not args.control:
+        # CLI without a pose controller still owns an account-scoped Actor.
+        import stand_height
+        if stand_height.actor_scale_enabled():
+            import xg_account
+            from qfsky.map_long0167 import map_long_engine
+            directory = xg_account.state_dir(args.account)
+            map_long_engine.POSE_OVERRIDE["height_source"] = stand_height.Source(directory, args.account, log)
     if args.control:
         import room_pose
         prepared0 = conn.prepare_current_long(load_account(args.account), version.cn_build(),

@@ -13,6 +13,11 @@ def enabled():
     return os.environ.get("SKY_STAND_HEIGHT", "1").strip().lower() not in {"0", "false", "no", "off"}
 
 
+def actor_scale_enabled():
+    # SKY_STAND_HEIGHT=0 still disables the entire account-height reader.
+    return enabled() and os.environ.get("SKY_ACTOR_SCALE", "1").strip().lower() not in {"0", "false", "no", "off"}
+
+
 def numbers(outfit):
     if not isinstance(outfit, dict):
         return None
@@ -63,13 +68,86 @@ def _decode(code, low, zero):
 
 
 def encode_codes(height, scale):
-    """Quantize only for fitting, never rewrite the Actor outfit block."""
+    """One native quantizer for both T143 fitting and the outgoing template copy."""
     return _encode(height, -3., 127), _encode(scale, -5., 159)
 
 
 def decode_codes(h8, s8):
     """The representative values seen by a reader, not the original unrounded pair."""
     return _decode(h8, -3., 127), _decode(s8, -5., 159)
+
+
+_NEUTRAL = encode_codes(0., 0.)
+_OUTFIT = "0x21df444|1"
+_COUNTER = "0x21df464|1"
+
+
+def _fields(body):
+    import anim_pose
+    import synth_capture
+    obs = synth_capture.inspect_actor_wire(body, verified_profile_sha256=anim_pose.SHA,
+                                          check_zero_padding=False)
+    index = synth_capture._index(obs)
+    ids, counter = index.get(_OUTFIT, ()), index.get(_COUNTER, ())
+    if len(ids) != 66 or len(counter) != 1:
+        return None
+    h, s, voice = (obs._tokens[i] for i in ids[-6:-3])
+    n = obs._tokens[counter[0]]
+    if ((h.kind, h.extent) != ("bits", 8) or (s.kind, s.extent) != ("bits", 8)
+            or (n.kind, n.extent) != ("raw", 4)):
+        return None
+    return (h.value, s.value), bytes(n.value), voice.value, obs._tokens, ids
+
+
+def patch_actor(body, codes, receipt=None):
+    """Apply a raw-seed decision to a working copy, never classify an animated frame.
+
+    A stale frame may need the matching counter as well. Do not import unrelated
+    slots from the standing body (in particular, voice has a delayed commit).
+    """
+    if codes is None:
+        return body
+    fields = _fields(body)
+    if fields is None:
+        return body
+    current, counter, voice, tokens, ids = fields
+    groups = {}
+    if current != codes:
+        values = [bytes(t.value).hex() if t.kind == "raw" else t.value for t in (tokens[i] for i in ids)]
+        values[-6:-4] = codes
+        groups[_OUTFIT] = values
+    if receipt is not None and counter != receipt[0] and (current != codes or voice == receipt[1]):
+        groups[_COUNTER] = [receipt[0].hex()]
+    if not groups:
+        return body
+    import social_pose
+    return social_pose.set_groups(body, groups)
+
+
+def direct_seed(engine, source=None):
+    """No pose override yet. Keep the verified engine input and idle binding intact."""
+    raw = engine._actor_seed
+    if not actor_scale_enabled():
+        return raw
+    cached = getattr(engine, "_height_seed", None)
+    if not cached or cached[0] is not raw or cached[1] is not source:
+        import social_pose
+        template = social_pose.bootstrap_stand(raw)
+        engine._height_seed = cached = (raw, source, template, None, raw)
+    if not cached[2]:
+        return raw
+    codes = _NEUTRAL
+    if source is not None:  # long_runner without --control, still scoped to its account
+        source.bind(raw)
+        source.poll()
+        codes = source.codes
+    if codes != cached[3]:
+        body = patch_actor(raw, codes)
+        if source is not None:
+            from room_pose import set_outfit_counter
+            body = set_outfit_counter(body, directory=source.path.parent)
+        engine._height_seed = cached = (raw, source, True, codes, body)
+    return cached[4]
 
 
 def _score(h8, s8):
@@ -155,13 +233,36 @@ def _read(path):
 
 
 class Source:
-    """One controller/account. File I/O only at bind and on the command thread."""
+    """One account. The controller reads files at bind/poll, never during rendering."""
     def __init__(self, directory, account, log):
         self.path = Path(directory) / _CACHE
         self.account, self.log = account, log
         self.raw = self.pair = self.fit = self.stamp = None
         self.template = self.attempted = False
         self.worker = None
+        self.actor_scale = actor_scale_enabled()
+        self.full_stamp = self._published = None
+
+    def reconcile(self, body, committed):
+        # A single immutable seed is authoritative, even if the command thread
+        # has observed a new pair but not yet published its matching counter.
+        if not self.actor_scale or not self.template or body is committed:
+            return body
+        cached = self._published
+        if cached is None or cached[0] is not committed:
+            fields = _fields(committed)
+            if fields is None or fields[0] == (0, 0):
+                return body
+            self._published = cached = (committed, fields[0], fields[1:3])
+        return patch_actor(body, cached[1], cached[2])
+
+    @property
+    def codes(self):
+        if not self.template or not self.actor_scale:
+            return None
+        codes = encode_codes(*self.pair) if self.pair is not None else _NEUTRAL
+        # Both minima together are the bootstrap sentinel. A single zero is valid.
+        return _NEUTRAL if codes == (0, 0) else codes
 
     def bind(self, raw):
         if raw is not self.raw:
@@ -173,7 +274,8 @@ class Source:
             self.attempted = True
             full = self.path.with_name("outfit.json")
             self.stamp = _stamp(self.path)
-            newer = (_stamp(full) or (0,))[0] > (self.stamp or (0,))[0]
+            self.full_stamp = _stamp(full)
+            newer = (self.full_stamp or (0,))[0] > (self.stamp or (0,))[0]
             first, second = (full, self.path) if newer else (self.path, full)
             self.pair = self.pair or _read(first) or _read(second)
             if self.pair is None and self.account:
@@ -191,7 +293,8 @@ class Source:
     def _load(self, account):
         try:
             pair = _fetch(account)
-            if pair is not None and _stamp(self.path) is None:
+            if pair is not None and (_stamp(self.path) is None or
+                                     (self.actor_scale and self.pair is None and _read(self.path) is None)):
                 remember(self.path.parent, dict(zip(("height", "scale"), pair)))
         except Exception:
             pass  # Never log an exception from the account layer.
@@ -199,7 +302,7 @@ class Source:
     def _apply(self, pair):
         self.pair = pair
         if self.template:
-            self.fit = estimate(*pair)
+            self.fit = fit_codes(*self.codes) if self.actor_scale else estimate(*pair)
             self.log("stand_height", available=1, height=pair[0], scale=pair[1],
                      feet=self.fit.feet, torso=self.fit.torso)
 
@@ -217,10 +320,16 @@ class Source:
 
     def poll(self):
         stamp = _stamp(self.path)
-        if stamp is not None and stamp != self.stamp:
-            pair = _read(self.path)
+        full = self.path.with_name("outfit.json")
+        full_stamp = _stamp(full) if self.actor_scale else self.full_stamp
+        changed = stamp is not None and stamp != self.stamp
+        full_changed = full_stamp is not None and full_stamp != self.full_stamp
+        if changed or full_changed:
+            pair = _read(self.path) if changed else None
+            if full_changed and (pair is None or full_stamp[0] > stamp[0]):
+                pair = _read(full) or pair
             if pair is not None:
-                self.stamp = stamp
+                self.stamp, self.full_stamp = stamp, full_stamp
                 if pair != self.pair:
                     self._apply(pair)
         return self.fit

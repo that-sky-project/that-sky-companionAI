@@ -841,6 +841,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(*desktop_actions.read_route(api, q))
             except (OSError, ValueError, ImportError, RuntimeError):
                 return self.reply(503, {"ok": False, "message": "未能读取动作或房间状态"})
+        if api == "/api/special-actions/settings":
+            if not self.same_origin():
+                return self.reply(403, {"error": "origin"})
+            import minigame_settings
+            return self.reply(200, minigame_settings.read_settings(xg_paths.CONTROL / "pose.json"))
         if api == "/api/special-actions/speed":
             if not self.same_origin():
                 return self.reply(403, {"error": "origin"})
@@ -944,7 +949,8 @@ class Handler(BaseHTTPRequestHandler):
         u = urlsplit(self.path)
         path = u.path
         action_route = path.removeprefix("/xiaoguang") in ("/api/candle", "/api/stance", "/api/voice",
-                                                               "/api/actions/stop", "/api/actions/play", "/api/actions/friend-warp")
+                                                               "/api/actions/stop", "/api/actions/play", "/api/actions/friend-warp",
+                                                               "/api/special-actions/settings")
         chat_send = path in ("/api/chat/send", "/xiaoguang/api/chat/send")
         speed_route = path in ("/api/special-actions/speed", "/xiaoguang/api/special-actions/speed")
         try:
@@ -1095,6 +1101,15 @@ class Handler(BaseHTTPRequestHandler):
                         raise ValueError("not_object")
                 except (ValueError, RecursionError):
                     return self.reply(400, {"error": "bad_json", "message": "动作请求格式不正确"})
+                if api == "/api/special-actions/settings":
+                    import minigame_settings
+                    try:
+                        result = minigame_settings.save_setting(xg_paths.CONTROL / "pose.json", data)
+                    except ValueError as exc:
+                        return self.reply(400, {"ok": False, "message": str(exc)})
+                    except OSError:
+                        return self.reply(503, {"ok": False, "message": "本地小游戏设置未保存"})
+                    return self.reply(200, result)
                 import desktop_actions
                 try:
                     return self.reply(*desktop_actions.write_route(api, data))

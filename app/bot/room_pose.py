@@ -34,6 +34,7 @@ import social_pose
 import player_status
 import social_invite
 import stand_guard
+import stand_height
 
 # 2026-11 T23-1：真人跳/飞/跳下跟随。文件缺失/关闭时这些模块完全不参与，
 # 现有行为逐字节不变。导入失败也只是保持旧逻辑。
@@ -623,11 +624,11 @@ class RoomTracker:
                     scan_status = (status_previous is None or
                                    now_mono - status_previous["observed_mono"] >= SEAT_SCAN_SECONDS)
                 minigame = getattr(self, "_minigame", None)
-                if minigame is not None and identity == minigame.owner:
+                if minigame is not None and identity != self.own_uuid and minigame.accepts(identity):
                     try:
                         minigame.actor(self,slot,identity,slot_version,room_generation,
                                        bytes(data[off+5:off+5+size]),now_mono)
-                    except (ValueError, IndexError, StopIteration):
+                    except (ValueError, IndexError, StopIteration, KeyError):
                         pass  # Bad/new Actor shape cannot become a game observation.
                 if scan_status:
                     # Separate monotonic throttle: wall-clock adjustment must not
@@ -1090,7 +1091,9 @@ def _home_seat_action(function):
                 game = getattr(self, "_minigame", None)
                 if not game:
                     return False
-                if (cmd.get("action") != "leave" and _os.environ.get("CLAUDEWORK_MINIGAME") == "1"
+                # Guest requests must go through the game gate before any solo action is cancelled.
+                if (cmd.get("sender_uuid", game.owner) == game.owner and cmd.get("action") != "leave"
+                        and _os.environ.get("CLAUDEWORK_MINIGAME") == "1"
                         and (isinstance(self.event, (anim_pose.GroundSitEvent, anim_pose.ContinuousEmoteEvent)) or
                              getattr(self, "_solo_gate", None) is not None)):
                     with self.__dict__.setdefault("_solo_lock", threading.RLock()):
@@ -1187,13 +1190,12 @@ class PoseController(SeatTiltControllerMixin, threading.Thread):
         import uuid
         self._desktop_account = account
         self._desktop_room = uuid.uuid4().hex
-        self.raw_seed = seed               # 录制原样（引擎没有覆盖时发的就是它）
-        seed = with_appearance(social_pose.stand(seed))     # 归成站立；站姿/装扮按 control/attitude + control/outfit.json
+        self.raw_seed = seed               # 录制原样：模板识别、T143 和地面坐标都以它为准
+        self._height_source = stand_height.Source(CONTROL_DIR, account, log) if stand_height.enabled() else None
+        seed = self._standing_seed(seed)
         self.path, self.seed, self.tracker, self.log, self.stop = Path(control_path), seed, tracker, log, stop
         self.seed_heading = anim_pose.yaw_heading(anim_pose.read(seed)["yaw1"])   # 种子录制时的朝向
         self._origin_scale = social_pose.configured_chibi_scale()
-        import stand_height
-        self._height_source = stand_height.Source(CONTROL_DIR, account, log) if stand_height.enabled() else None
         self._remember_chibi(seed)
         self.base = seed                   # 姿态底板（待机或举烛），动画字段由 post 按时间表覆盖
         self.last_mtime = None
@@ -2157,6 +2159,28 @@ class PoseController(SeatTiltControllerMixin, threading.Thread):
         except Exception as exc:                            # 计数器失败不能拖垮姿态线程
             self.log("voice_counter_error", error=str(exc)[:160])
 
+    def _height_pinned(self):
+        if self._hop_running():
+            return True
+        source = getattr(self, "_height_source", None)
+        air = getattr(self, "_air_motion", None)
+        return bool(source and source.codes and air is not None and self.motion is air)
+
+    def _count_appearance(self, seed, base, live):
+        source = getattr(self, "_height_source", None)
+        codes = source.codes if source else None
+        counted = set_outfit_counter(stand_height.patch_actor(seed, codes))
+        n = outfit_counter_of(counted)
+
+        def sync(body):
+            if body == seed:
+                return counted
+            body = stand_height.patch_actor(body, codes)
+            return _patch_counter(body, n) if n is not None else body
+
+        updated = sync(base)
+        return counted, updated, updated if live == base else sync(live)
+
     @_appearance_write
     def _set_outfit(self, outfit, changes=None):
         if not isinstance(outfit, dict) or not outfit:
@@ -2184,11 +2208,16 @@ class PoseController(SeatTiltControllerMixin, threading.Thread):
         switched_chibi = new_mask != previous_mask and None not in (new_mask, previous_mask)
         pending = getattr(self, "_pending_chibi_outfit", None)
         height = getattr(self, "_height_source", None)
-        if (switched_chibi or pending or (height and height.changes(outfit))) and self._hop_running():
+        changing = height and height.changes(outfit)
+        if (switched_chibi and self._hop_running()) or ((pending or changing) and self._height_pinned()):
             # Fixed-step Hop pins the Actor seed identity (including outfit).
             # Commit at release, never invalidate an in-air proof for clothing.
             if pending and isinstance(changes, list) and isinstance(pending[1], list):
                 changes = pending[1] + changes
+            if pending and height and height.codes and stand_height.numbers(outfit) is None:
+                pair = stand_height.numbers(pending[0])
+                if pair is not None:
+                    outfit = dict(outfit, height=pair[0], scale=pair[1])
             self._pending_chibi_outfit = (outfit, changes)
             return
         self._pending_chibi_outfit = None
@@ -2200,11 +2229,9 @@ class PoseController(SeatTiltControllerMixin, threading.Thread):
                                       for body in (new_seed, new_base, new_override))):
             self.log("outfit_skipped", reason="chibi_wire_shape")
             return
-        new_seed = set_outfit_counter(new_seed)
-        n = outfit_counter_of(new_seed)
-        if n is not None:
-            new_base = new_seed if old_base == old_seed else _patch_counter(new_base, n)
-            new_override = _patch_counter(new_override, n) if busy and override else new_base
+        if height:
+            height.observe(outfit)
+        new_seed, new_base, new_override = self._count_appearance(new_seed, new_base, new_override)
         try:
             CONTROL_DIR.mkdir(parents=True, exist_ok=True)
             slots = set(only or ())
@@ -2218,8 +2245,6 @@ class PoseController(SeatTiltControllerMixin, threading.Thread):
             _write_appearance_json(CONTROL_DIR / "outfit.json", outfit)
         except OSError as exc:
             self.log("outfit_persist_error", error=str(exc)[:160])
-        if height:
-            height.observe(outfit)
         self._remember_chibi(new_seed)
         self.seed, self.base = new_seed, new_base
         self._set_override(new_override)  # One publish: mask and counter travel together.
@@ -2387,6 +2412,10 @@ class PoseController(SeatTiltControllerMixin, threading.Thread):
             self.seed = snapshot["seed"]
             self.base = snapshot["base"]
             self._remember_chibi(self.seed)
+            source = getattr(self, "_height_source", None)
+            if source and source.codes:
+                # Only the landing was rolled back, not a later account update.
+                self.seed, self.base, _ = self._count_appearance(self.seed, self.base, self.base)
             self.home = tuple(snapshot["home"])
             self.position = tuple(snapshot["position"])
             self.heading = snapshot.get("heading")
@@ -2449,7 +2478,7 @@ class PoseController(SeatTiltControllerMixin, threading.Thread):
         self._last_reground = 0.0
         self._terrain_prepared = False
         self.raw_seed = seed
-        self.seed = with_appearance(social_pose.stand(seed))
+        self.seed = self._standing_seed(seed)
         self.seed_heading = anim_pose.yaw_heading(anim_pose.read(self.seed)["yaw1"])
         self.home = anim_pose.read_origin(self.seed)
         self._placement_wire_y = self.home[1]   # 目标种子自己的 Actor 原点高度（wire y）
@@ -2651,6 +2680,16 @@ class PoseController(SeatTiltControllerMixin, threading.Thread):
             body = anim_pose.write(body, code90=0)
         return pos, h, body, posed
 
+    def _standing_seed(self, raw):
+        # Classify before normalisation. with_appearance fingerprints the complete
+        # outfit exactly once, including the two quantized bytes.
+        source = getattr(self, "_height_source", None)
+        if source and source.actor_scale:
+            source.bind(raw)
+            if source.template and not self._hop_running():
+                source.poll()
+        return with_appearance(stand_height.patch_actor(social_pose.stand(raw), source.codes if source else None))
+
     def _remember_chibi(self, seed):
         if getattr(self, "_height_source", None):
             self._stand_fit = self._height_source.bind(self.raw_seed)
@@ -2686,6 +2725,11 @@ class PoseController(SeatTiltControllerMixin, threading.Thread):
     def _chibi_wire_body(self, body):
         """Translate once, using the mask in the same bytes as the outfit counter."""
         try:
+            source = getattr(self, "_height_source", None)
+            if source:
+                # A frame read before publication can outlive its seed, even on
+                # the early-return seated/carry paths. Never count in a callback.
+                body = source.reconcile(body, self.seed)
             fit = getattr(self, "_stand_fit", None)
             if not getattr(self, "_chibi_seen", False) and not fit:
                 return body
@@ -2911,7 +2955,8 @@ class PoseController(SeatTiltControllerMixin, threading.Thread):
         # just before the commit can still be corrected according to its mask.
         if not idle:
             o["post"] = self._safe_post
-        elif getattr(self, "_chibi_seen", False) or getattr(self, "_stand_fit", None):
+        elif (getattr(self, "_chibi_seen", False) or getattr(self, "_stand_fit", None)
+              or (getattr(self, "_height_source", None) and self._height_source.codes)):
             o["post"] = self._chibi_wire_body
         else:
             o.pop("post", None)
@@ -6654,15 +6699,34 @@ class PoseController(SeatTiltControllerMixin, threading.Thread):
     @_appearance_write
     def _flush_chibi_outfit(self):
         pending = getattr(self, "_pending_chibi_outfit", None)
-        if pending and not self._hop_running():
+        if pending and not self._height_pinned():
             self._set_outfit(*pending)
+
+    @_appearance_write
+    def _poll_height(self, source):
+        if not source.template or self._height_pinned():
+            return
+        codes = source.codes
+        if codes and getattr(self, "_pending_chibi_outfit", None):
+            return  # Let the deferred outfit commit first, as a single appearance.
+        previous, self._stand_fit = self._stand_fit, source.poll()
+        live = map_long_engine.POSE_OVERRIDE.get("seed") or self.base
+        if codes != source.codes:
+            self.seed, self.base, live = self._count_appearance(self.seed, self.base, live)
+            self._set_override(live)
+        elif not previous and self._stand_fit:
+            self._set_override(live)
 
     def _poll(self):
         source = getattr(self, "_height_source", None)
-        if source and source.template and not self._hop_running():
-            previous, self._stand_fit = self._stand_fit, source.poll()
-            if not previous and self._stand_fit:
-                self._set_override(map_long_engine.POSE_OVERRIDE.get("seed") or self.base)
+        if source and not source.actor_scale:
+            self._poll_height(source)
+        self._poll_commands(source)
+        if source and source.actor_scale:
+            # One wardrobe transaction can publish both a cache and a command.
+            self._poll_height(source)
+
+    def _poll_commands(self, source):
         import friend_warp_runtime
         friend_warp_runtime.poll(self)
         bridge = getattr(self, "_stance_bridge", None)
@@ -7352,7 +7416,7 @@ def with_appearance(seed):
     return set_outfit_counter(out)
 
 
-def set_outfit_counter(body, fingerprint=None):
+def set_outfit_counter(body, fingerprint=None, *, directory=None):
     """外层计数单调递增：control/outfit_counter 记 {"counter": 用过的最大值, "fingerprint": 上次整套外观指纹}。
     外观指纹变了用 最大值+1；没变（重连/换图/只是改朝向）沿用。旧文件只有 "attitude" 字段时视为指纹缺失，迁移一次。"""
     import synth_capture
@@ -7362,7 +7426,7 @@ def set_outfit_counter(body, fingerprint=None):
         return body
     here = int.from_bytes(bytes(o._tokens[ids[0]].value), "little")
     fp = fingerprint or outfit_fingerprint(body)
-    f = CONTROL_DIR / "outfit_counter"
+    f = (directory or CONTROL_DIR) / "outfit_counter"
     try:
         rec = json.loads(f.read_text(encoding="utf-8"))
         n, last = int(rec["counter"]), rec.get("fingerprint")
@@ -7371,7 +7435,7 @@ def set_outfit_counter(body, fingerprint=None):
     if last != fp:
         n = max(n, here) + 1
         try:
-            CONTROL_DIR.mkdir(parents=True, exist_ok=True)
+            f.parent.mkdir(parents=True, exist_ok=True)
             _write_appearance_json(f, {"counter": n, "fingerprint": fp})
         except OSError:
             pass

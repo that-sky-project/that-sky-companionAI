@@ -1,6 +1,6 @@
 """T116: single-room, own-Actor minigame controller. No network on import.
-Transport, time, local owner identity, and locomotion are adapters. Only a peer
-whose UUID is the configured owner can start or join with this implementation.
+Transport, time, local owner identity, and locomotion are adapters.
+The configured owner controls priority; each match pins its own room peer.
 """
 from __future__ import annotations
 import math
@@ -12,6 +12,7 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 import anim_pose as ap
+import minigame_settings
 import minigame_speed
 import minigame_wire as wire
 from minigame_session import Binding, Config, Session
@@ -110,13 +111,14 @@ class Peer:
     observed: float
     fields: dict
     anim: dict
+    body: bytes | None = None  # latest unparsed candidate, never a publication base
 
 def enabled():
     return os.environ.get("CLAUDEWORK_MINIGAME")=="1"
 
 def _same(a,b):
     return (a is not None and b is not None and a.engine is b.engine and
-            a.binding==b.binding and a.uuid==b.uuid and a.own_uuid==b.own_uuid)
+            a.binding==b.binding and a.map_id==b.map_id and a.uuid==b.uuid and a.own_uuid==b.own_uuid)
 
 class RunnerSession(Session):
     enabled = staticmethod(enabled)  # Same explicit opt-in as chat and the app.
@@ -153,7 +155,7 @@ class MatchClip(ap.AnimEvent):
 
 
 class Game:
-    """One owner, one match, one local tap counter. No catch-up scoring."""
+    """One bound opponent, one match, one local tap counter. No catch-up scoring."""
     def __init__(self, ctl, sender, *, mono=time.monotonic, wall=time.time, rng=None):
         self.c,self.sender,self.mono,self.wall=ctl,sender,mono,wall
         self.lock=threading.RLock()
@@ -165,7 +167,11 @@ class Game:
         self.motion=None
         self.steps=[]
         self.autojoin=False
-        self.consumed=None
+        self.allow_others=True
+        self.peers={}
+        self.consumed=set()
+        self.cooldown={}
+        self.pending_cmd=None
         self.latest_frame=None
         self.cleanup=None
 
@@ -177,50 +183,95 @@ class Game:
             except OSError: owner=None
         try: owner=str(uuid.UUID(owner))
         except (TypeError,ValueError,AttributeError):owner=None
-        auto=os.environ.get("CLAUDEWORK_MINIGAME_AUTOJOIN")
-        if auto is None:
-            # Persistent per-control setting. An explicit environment 0 always wins.
-            try:auto=(path/"minigame_autojoin").read_text(encoding="utf8").strip()
-            except OSError:auto=None
-        auto=auto=="1"
+        auto=minigame_settings.autojoin(self.c.path)
+        others=minigame_settings.allow_others(self.c.path)
         with self.lock:
-            self.owner,self.autojoin=owner,auto
-            if not enabled() or (self.match and self.match["peer"].uuid!=owner):
-                self._drop("disabled_or_owner_changed",restore=False)
+            changed=owner!=self.owner
+            self.owner,self.autojoin,self.allow_others=owner,auto,others
+            if changed or not enabled():
+                self.stop("reset")
+            elif not others:
+                if self.match and self.match["peer"].uuid!=owner:
+                    self._drop("guests_disabled",restore=False)
+                if self.pending_cmd and self.pending_cmd[2].uuid!=owner:self.pending_cmd=None
+                if self.peer and self.peer.uuid!=owner:self.peer=self.cleanup=None
+                self.peers={u:p for u,p in self.peers.items() if u==owner}
+
+    def accepts(self,identity):
+        # Cheap receive-thread prefilter only. Rechecked under lock at publication.
+        return bool(identity and enabled() and (identity==self.owner or self.allow_others))
+
+    @staticmethod
+    def _decode(p):
+        fields=wire.read_actor(p.body)
+        aa=ap.read(p.body)
+        return Peer(p.binding,p.engine,p.own_uuid,p.uuid,p.map_id,p.observed,fields,
+                    {k:aa[k] for k in ("ox","oy","oz","yaw1","key","gen","mode","emote_hold")})
+
+    def _remember(self,p):
+        self.peers[p.uuid]=p
+        if p.body is None and not self._inviting(p):
+            self.consumed.discard(p.binding)
+        if _same(p,self.peer) or (not self.active() and p.uuid==self.owner):
+            self.peer=p
 
     def actor(self, tracker, slot, identity, version, generation, body, at):
-        # Called AFTER the existing authenticated receiver decoded the entire snapshot.
-        if not enabled() or identity!=self.owner:return
+        # Never acquire game.lock under tracker.lock or parse under the tracker lock.
+        if not self.accepts(identity):return
         with tracker.lock:
             own=tracker._own_social_binding_locked()
-            if (own is None or own==slot or tracker.room_generation!=generation or
-                    tracker.slots.get(slot)!=identity or tracker._slot_versions.get(slot)!=version or
-                    not tracker._social_source_fresh_locked(slot)):return
-            engine,mm=tracker._engine,tracker.confirmed_map_id
+            if (own is None or own==slot or identity==tracker.own_uuid or tracker.room_generation!=generation or
+                    tracker.slots.get(slot)!=identity or version is None or tracker._slot_versions.get(slot)!=version or
+                    tracker._slot_versions.get(own) is None or not tracker._social_source_fresh_locked(slot)):return
             b=Binding(str(generation),tracker.epoch,own,slot,
                       str(tracker._slot_versions[own]),str(version),str(generation)+":"+identity)
-            own_uuid=tracker.own_uuid
-        fields=wire.read_actor(body)
-        aa=ap.read(body)
-        p=Peer(b,engine,own_uuid,identity,mm,at,fields,
-               {k:aa[k] for k in ("ox","oy","oz","yaw1","key","gen","mode","emote_hold")})
+            p=Peer(b,tracker._engine,tracker.own_uuid,identity,tracker.confirmed_map_id,at,{},{},body)
+        # Keep only the latest snapshot for idle visitors. Decode when requested
+        # or on idle autojoin polls; also observe withdrawal of consumed offers.
+        if identity==self.owner or _same(self.peer,p):
+            p=self._decode(p)
         with self.lock:
-            if identity!=self.owner or not enabled():return
-            self.peer=p
-            if fields["game_phase"]!=1:self.consumed=None
+            old=self.peers.get(identity)
+            if old and old.observed>at:return
+            if not self.accepts(identity):return
+            if p.body is not None and (_same(self.peer,p) or b in self.consumed):p=self._decode(p)
+            self._remember(p)
 
-    def valid_locked(self,p,now):
-        # Caller holds tracker.lock. Re-check even when queuing an already built payload.
+    def _binding_locked(self,p):
         t=self.c.tracker
-        return (p is not None and enabled() and p.uuid==self.owner and
+        return (p is not None and self.accepts(p.uuid) and p.uuid!=p.own_uuid and
                 t._engine is p.engine and t.room_generation==int(p.binding.room) and
+                getattr(t,"confirmed_map_id",p.map_id)==p.map_id and
                 t.epoch==p.binding.epoch and t._own_social_binding_locked()==p.binding.own and
                 t.slots.get(p.binding.peer)==p.uuid and t.slots.get(p.binding.own)==p.own_uuid and
+                list(t.slots.values()).count(p.uuid)==1 and
                 str(t._slot_versions.get(p.binding.peer))==p.binding.peer_incarnation and
-                str(t._slot_versions.get(p.binding.own))==p.binding.own_incarnation and
-                0<=now-p.observed<=5.0)
+                str(t._slot_versions.get(p.binding.own))==p.binding.own_incarnation)
+
+    def _current_locked(self,p,now):
+        return self._binding_locked(p) and 0<=now-p.observed<=5.0
+
+    def valid_locked(self,p,now):
+        # Current roster membership alone is insufficient for a live match.
+        m=self.match or (self.cleanup[0] if self.cleanup else None)
+        return (self._current_locked(p,now) and (m is None or _same(p,m["peer"])))
+
     def _valid(self,p,now):
         with self.c.tracker.lock:return self.valid_locked(p,now)
+
+    def _candidate(self,identity,now):
+        p=self.peers.get(identity)
+        if p is None and self.peer and self.peer.uuid==identity:p=self.peer
+        with self.c.tracker.lock:
+            if not self._current_locked(p,now):return None
+        if p.body is not None:
+            try:p=self._decode(p)
+            except (KeyError,ValueError,IndexError,StopIteration):
+                self.peers.pop(identity,None)
+                return None
+            self._remember(p)
+        return p
+
     def _send(self,game):
         p=self.peer
         if not game or not self.match or not _same(p,self.match["peer"]):return False
@@ -247,48 +298,95 @@ class Game:
                 and not getattr(c,"_home_sit_pending",None) and not getattr(c,"candle_reply",None)
                 and not isinstance(c.event,(ap.ContinuousEmoteEvent,ap.GroundSitEvent))
                 and not (isinstance(c.event,ap.AnimEvent) and c.event.phase(self.mono())[0]!="idle"))
-    def _reject(self,cmd,reason,retry=False):
-        # T116 hotfix：拒绝原因写日志；仅“还在收尾上一个动作”时排队，service() 5 s 内逐帧重试。
-        now=self.mono()
-        pend=getattr(self,"pending_cmd",None)
-        if retry:
+    def _reject(self,cmd,reason,retry=None):
+        # Only a single, already resolved request can retry. Pin its incarnation,
+        # not just its UUID; a new room or slot needs a new request.
+        pend=self.pending_cmd
+        if retry is not None:
             if pend is None or pend[0] is not cmd:
-                self.pending_cmd=(cmd,now)
+                self.pending_cmd=(cmd,self.mono(),retry)
                 self.c.log("minigame_pending",action=cmd.get("action"),game=cmd.get("game"),reason=reason)
             return True
         if pend is not None and pend[0] is cmd:self.pending_cmd=None
         self.c.log("minigame_reject",action=cmd.get("action"),game=cmd.get("game"),reason=reason)
         return False
+
+    @staticmethod
+    def _inviting(p):
+        f=p.fields
+        return (f["game_phase"]==1 and f["game_open"]==1 and not f["game_host_ref_wire"]
+                and f["game_kind"] in NAMES)
+
+    def _joining_live(self,m,p):
+        f=p.fields
+        if f["game_kind"]!=KINDS[m["game"]]:return False
+        if self._inviting(p):return True
+        # A transition out of offer is only a commit after we subscribed.
+        return (f["game_phase"] in (2,3) and not f["game_host_ref_wire"] and
+                (m.get("last_fields") or {}).get("game_host_ref_wire")==p.binding.peer)
+
+    def _distance(self,p):
+        return math.dist(self.c.position,tuple(p.anim[k] for k in ("ox","oy","oz")))
+
     def command(self,cmd):
         with self.lock:
             now=self.mono()
-            if cmd.get("action")=="leave":
-                # The Android panel has two separate leave buttons. A request
-                # naming a game must not cancel the other active game.
-                if "game" in cmd and (self.match is None or cmd["game"]!=self.match["game"]):
-                    return False
+            # Only legacy local panel commands omit sender_uuid. Chat never
+            # accepts a target, slot or override from the message text.
+            who=cmd.get("sender_uuid",self.owner)
+            if not isinstance(who,str) or not self.accepts(who):return self._reject(cmd,"bad_sender")
+            owner=who==self.owner
+            m=self.match
+            pend=self.pending_cmd
+            retry=pend and pend[0] is cmd
+            if "issued_at" in cmd and not retry:
+                ts=cmd["issued_at"]
+                if type(ts) not in (float,int) or not 0<=self.wall()-ts<=5:
+                    return self._reject(cmd,"expired_command")
+            role=cmd.get("action")
+            if role=="leave":
+                if "game" in cmd and (not m or cmd["game"]!=m["game"]):return False
+                bound=m["peer"] if m else pend[2] if pend else None
+                if bound and (cmd.get("room_generation",int(bound.binding.room))!=int(bound.binding.room)
+                              or cmd.get("own_uuid",bound.own_uuid)!=bound.own_uuid):return False
+                if not owner:
+                    if not bound or who!=bound.uuid:return False
+                    expected=m["id"] if m else pend[0].get("request_id")
+                    if cmd.get("match_id",expected)!=expected:return False
+                    if m and not self._valid(self.peer,now):return False
                 self.pending_cmd=None
-                self._drop("user_leave");return True
-            p=self.peer
-            if cmd.get("action") not in ("host","join"):return self._reject(cmd,"bad_action")
-            if self.match is not None:return self._reject(cmd,"already_in_match")
-            if p is None or not self._valid(p,now):return self._reject(cmd,"owner_not_valid")
-            role=cmd["action"]
+                if m and owner and m["peer"].uuid!=who:self._finish("interrupted")
+                self._drop("user_leave")
+                return True
+            if role not in ("host","join"):return self._reject(cmd,"bad_action")
+            if m and (not owner or m["peer"].uuid==who):return self._reject(cmd,"already_in_match")
+            if pend and not retry and not owner:return self._reject(cmd,"request_pending")
+            p=self._candidate(who,now)
+            if (not p or (retry and not _same(p,pend[2])) or
+                    cmd.get("room_generation",int(p.binding.room))!=int(p.binding.room) or
+                    cmd.get("own_uuid",p.own_uuid)!=p.own_uuid):
+                return self._reject(cmd,"peer_not_valid")
+            if self.cooldown.get(who,0)>now:return self._reject(cmd,"cooldown")
+            if not self._distance(p)<=12:return self._reject(cmd,"peer_too_far")
             game=cmd.get("game")
             if role=="join":
-                if p.fields["game_phase"]!=1 or not p.fields["game_open"]:
-                    return self._reject(cmd,"owner_not_inviting",retry=True)
+                if not self._inviting(p):
+                    return self._reject(cmd,"peer_not_inviting",retry=None if m else p)
                 game=game or NAMES.get(p.fields["game_kind"])
                 if KINDS.get(game)!=p.fields["game_kind"]:return self._reject(cmd,"game_kind_mismatch")
-                if self.consumed==p.binding:return self._reject(cmd,"invite_already_used")
+                if p.binding in self.consumed:return self._reject(cmd,"invite_already_used")
             if game not in KINDS:return self._reject(cmd,"unknown_game")
             if role=="host" and (p.fields["game_phase"] or p.fields["game_host_ref_wire"]):
-                return self._reject(cmd,"owner_busy_in_game")
-            if math.dist(self.c.position,tuple(p.anim[k] for k in ("ox","oy","oz")))>12:
-                return self._reject(cmd,"owner_too_far")
-            if not self._idle():return self._reject(cmd,"not_idle",retry=True)
+                return self._reject(cmd,"peer_busy_in_game")
+            if m:
+                # Only a viable owner request reaches here. Let any published
+                # guest match finish its normal two clean frames before takeover.
+                self._finish("interrupted")
+                self._drop("owner_takeover",restore=m["published"])
+            if self.cleanup or not self._idle():return self._reject(cmd,"not_idle",retry=p)
+            if not self._valid(p,self.mono()):return self._reject(cmd,"binding_lost")
             self.pending_cmd=None
-            self.cleanup=None
+            self.peer=p
             # Accepted host/join is the match boundary: sample once, never in a tap,
             # Score handler, refresh, or round transition. Seek has no tap-speed file.
             lo,hi=(minigame_speed.resolve(getattr(self.c,"path",None))
@@ -296,13 +394,14 @@ class Game:
             ses=RunnerSession(p.binding,game,role,now,config=Config(hz_min=lo,hz_max=hi,run_timeout=150.),rng=self.rng)
             if not ses.observe(p.binding,p.binding,"user_start" if role=="host" else "peer_offer",now,
                                source=None if role=="host" else p.binding.peer):return False
-            self.match=m=dict(id=uuid.uuid4().hex,game=game,role=role,peer=p,session=ses,created=now,
+            self.match=m=dict(id=cmd.get("request_id") or uuid.uuid4().hex,game=game,role=role,peer=p,session=ses,created=now,
                    state="offer" if role=="host" else "joining",since=now,started=None,round=0,adv=4,
                    clicks=wire.TapWindow(p.binding.own,p.binding.peer,p.binding.epoch,hz_min=lo,hz_max=hi,rng=self.rng),
                    scores={},counts={},applied=0,clip=None,anim=None,last_stamp=None,last_frame=None,
                    prior_event=self.c.event,moved=False,found=False,seen_member=False,terminal=None,reaction=False,published=False)
             if role=="host":self._clip(WAIT[game],8,1,2)
-            if role=="join":self.consumed=p.binding
+            if role=="join":self.consumed.add(p.binding)
+            self.cooldown[who]=now+5.
             self.c._set_override(self.c.base)
             return True
 
@@ -330,7 +429,8 @@ class Game:
 
     def _finish(self,outcome):
         m=self.match;p=m["peer"]
-        self.result=dict(id=m["id"],at=self.wall(),owner_uuid=p.uuid,own_uuid=p.own_uuid,map_id=p.map_id,
+        self.result=dict(id=m["id"],at=self.wall(),owner_uuid=self.owner,peer_uuid=p.uuid,
+                         own_uuid=p.own_uuid,map_id=p.map_id,room_generation=int(p.binding.room),
                          game=m["game"],outcome=outcome)
     def _drop(self,reason,restore=True):
         m=self.match
@@ -369,7 +469,10 @@ class Game:
             self._drop(reason,restore=False)
             self.cleanup=None
             if reason in ("switch_map","reset","relocate"):
-                self.peer=self.result=self.consumed=None
+                self.peer=self.result=self.pending_cmd=None
+                self.peers.clear()
+                self.consumed.clear()
+                self.cooldown.clear()
     def tap_clock(self):
         # Render/snapshot frequency is not a click rate. This worker only counts
         # actual local ticks in running windows; it never changes either Actor or sends.
@@ -384,8 +487,14 @@ class Game:
     def active(self): return self.match is not None or self.cleanup is not None
     def public(self):
         m=self.match
-        return ({"game":m["game"],"role":m["role"],"stage":m["state"],"round":m["round"]}
-                if m else None)
+        if m:
+            return {"game":m["game"],"role":m["role"],"stage":m["state"],"round":m["round"],
+                    "id":m["id"],"peer_uuid":m["peer"].uuid}
+        if self.pending_cmd:
+            cmd,_,p=self.pending_cmd
+            return {"game":cmd.get("game"),"role":cmd["action"],"stage":"pending",
+                    "id":cmd.get("request_id"),"peer_uuid":p.uuid}
+        return None
 
     def _halt_seek_walk(self):
         motion=self.motion;c=self.c
@@ -536,6 +645,8 @@ class Game:
                     (f["game_phase"]==1 and st not in ("offer","joining"))):
                 self._drop("peer_replaced_game");return
         if st in ("offer","joining"):
+            if role=="join" and not self._joining_live(m,p):
+                self._drop("invite_closed");return
             if now-m["created"]>25:self._drop("no_join");return
             member=(f["game_host_ref_wire"]==p.binding.own and f["game_kind"]==KINDS[game]) if role=="host" else (
                     f["game_phase"] in (2,3) and f["game_kind"]==KINDS[game])
@@ -628,19 +739,35 @@ class Game:
     def service(self):
         # Poller only: resolve config and route on its own thread, never an Actor parser callback.
         with self.lock:
-            pend=getattr(self,"pending_cmd",None)
+            now=self.mono()
+            with self.c.tracker.lock:
+                # A stale Actor cannot play, but a sampling gap is not a new invitation.
+                self.peers={u:p for u,p in self.peers.items() if self._binding_locked(p)}
+            self.consumed.intersection_update(p.binding for p in self.peers.values())
+            self.cooldown={u:t for u,t in self.cooldown.items() if t>now}
+            pend=self.pending_cmd
             if pend is not None and not self.match:
                 if self.mono()-pend[1]>5.0:
                     self.pending_cmd=None
                     self.c.log("minigame_reject",action=pend[0].get("action"),game=pend[0].get("game"),reason="pending_timeout")
                 else:
                     self.command(pend[0])
-            if not self.match and self.autojoin and enabled() and self.peer:
-                self.command({"action":"join"})
+            if not self.active() and not pend and self.autojoin and enabled() and self._idle():
+                # No queued automatic commands. Prefer an inviting owner, then
+                # the nearest open host; never substitute a bystander's offer.
+                choices=[]
+                for u in list(self.peers):
+                    p=self._candidate(u,now)
+                    if not p or not self._inviting(p) or p.binding in self.consumed or u in self.cooldown:continue
+                    d=self._distance(p)
+                    if d<=12:choices.append((u!=self.owner,d,p.binding.peer,u))
+                if choices:self.command({"action":"join","sender_uuid":min(choices)[-1]})
             m=self.match
             if not m:return
             if not _same(self.peer,m["peer"]) or not self._valid(self.peer,self.mono()):
                 self._drop("stale_peer",restore=False);return
+            if m["state"]=="joining" and not self._joining_live(m,self.peer):
+                self._drop("invite_closed");return
             if m["role"]=="join" and (m["state"]=="hide" or m["state"] in ("joining","arm") and m["game"]=="ArmWrestle"):
                 self._walk(m["game"]=="Seek")
             elif m["role"]=="host" and m["game"]=="Seek" and m["state"]=="search":

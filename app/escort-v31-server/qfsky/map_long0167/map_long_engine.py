@@ -345,7 +345,11 @@ class MapLongEngine:
         if os.environ.get('CLAUDEWORK_LONG')=='1':
             seed=POSE_OVERRIDE.get('seed')
             if seed:return seed
-        return self._actor_seed
+        try:
+            from stand_height import direct_seed
+        except ImportError:  # Standalone qfsky, without the bot modules.
+            return self._actor_seed
+        return direct_seed(self, POSE_OVERRIDE.get("height_source"))
 
     def _cw_post(self,body):
         # claudework：长模式下推进后的后处理（如把一次性动画的起点钉住）；出错则原样返回
@@ -495,6 +499,7 @@ class MapLongEngine:
 
     def close(self):
         self._closed=True;self._pending=self._pending_data=None;self._actor_seed=b''
+        self._height_seed=None
         if hasattr(self,'_scene'):self._scene.close()
         _trace_scene_v31t(self,closing=True)
     def metadata(self):
