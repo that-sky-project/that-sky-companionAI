@@ -51,6 +51,7 @@ MESSAGES = {
     "gamedata_busy": "正在处理另一批数据，请稍后重试。",
     "gamedata_plan_changed": "资源清单或本机游戏号已变化，请重新查看大小并确认。",
     "gamedata_consent_required": "请先确认下载大小。",
+    "bootstrap_file_missing": "开局数据包缺少必要文件，已有数据已保留。请重新下载完整开局数据包；若仍失败，请将 starter-missing.log 发给维护者。",
     "bootstrap_account_changed": "本机游戏号在准备过程中变化；此前的数据未切换，请重新查看大小。",
 }
 
@@ -347,3 +348,5 @@ def _run(account, accounts, key, stop, approved_network=None, bundle_receipt=Non
             _task.update(locals().get("result") or _reply_error("starter_install"),
                          running=False, stage="done")
             _task.pop("_accounts", None)
+            if not _task.get("ok"):
+                _task.pop("account", None)

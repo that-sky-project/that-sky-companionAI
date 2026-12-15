@@ -31,6 +31,20 @@ SAY_EVERY = 180.0             # 自言自语最多这么久一句
 SIT_HINT_EVERY = 600.0        # 坐下提醒“加/”最多 10 分钟一次
 REVISIT = 300.0               # 同一个人 5 分钟内不重复去缠
 SIT_HINT = "我在这儿坐一会儿～想跟我聊天的话，话前面加个“/”哦，比如“/你好”"
+
+
+def sit_line(say, setting=("prefix", "/")):
+    """坐下时的提醒跟着用户设的触发前缀走；不用前缀时只说可以直接聊。"""
+    mode, prefix = setting
+    if mode == "all":
+        return say or "我在这儿坐一会儿～想聊天直接跟我说就好"
+    if prefix in say or (prefix == "/" and "／" in say):
+        return say
+    if say:
+        return say + f" 想跟我聊天的话，话前面加个“{prefix}”哦～"
+    return SIT_HINT.replace("/", prefix)
+
+
 ACTIONS = {
     "candle": "走到某人身边举蜡烛帮他点火（要 target）",
     "greet": "走到某人身边做个打招呼的动作（要 target，emote 选一个）",
@@ -303,7 +317,7 @@ class Wanderer(threading.Thread):
                              **({"home_seat_context": seat_context} if seat_context is not None else {})}, who=target)
             if people and now - self.last_hint > SIT_HINT_EVERY:      # 主动坐下：必须提醒“加/”
                 self.last_hint = self.last_say = now
-                line = say if ("/" in say or "／" in say) else (say + " 想跟我聊天的话，话前面加个“/”哦～" if say else SIT_HINT)
+                line = sit_line(say, getattr(self.bot, "trigger_setting", lambda: ("prefix", "/"))())
                 if seat_context is not None:
                     threading.Timer(6.0, self._home_sit_hint, args=(seat_context, line)).start()
                 else:

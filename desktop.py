@@ -15,6 +15,13 @@ from urllib.request import ProxyHandler, Request, build_opener
 
 import psutil
 try:
+    import xg_paths
+except ModuleNotFoundError as exc:
+    if exc.name != "xg_paths":
+        raise
+    from app import xg_paths
+
+try:
     import install_support
 except ModuleNotFoundError as exc:
     if exc.name != "install_support":
@@ -50,7 +57,7 @@ def _lifecycle_log(data, event, **fields):
     row = {"time": time.strftime("%Y-%m-%dT%H:%M:%S"), "event": event}
     row.update(fields)
     try:
-        logs = Path(data) / "logs"
+        logs = Path(xg_paths.long_path(Path(data) / "logs", force=True))
         logs.mkdir(parents=True, exist_ok=True)
         with (logs / "desktop-lifecycle.log").open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(row, ensure_ascii=False) + "\n")
@@ -60,7 +67,7 @@ def _lifecycle_log(data, event, **fields):
 
 def _read_json(path):
     try:
-        value = json.loads(Path(path).read_text(encoding="utf-8"))
+        value = json.loads(Path(xg_paths.long_path(path)).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
     return value if isinstance(value, dict) else None
@@ -320,7 +327,7 @@ def _cleanup_stale_backends(data):
 
     # The old record is either gone, invalid, or owned by a non-backend PID.
     try:
-        (data / "control" / "web.json").unlink()
+        Path(xg_paths.long_path(data / "control/web.json")).unlink()
     except OSError:
         pass
     _lifecycle_log(data, "startup_cleanup_done", cleared=cleared, failed=[])
@@ -592,12 +599,15 @@ class Backend:
     def start(self):
         app = self.root / "app"
         python = self.root / "runtime/python/python.exe"
-        if not python.is_file() or not (app / "bot/control_api.py").is_file():
-            raise install_support.InstallProblem("runtime_missing", "未找到随包 Python 或本机后台。" + install_support.REEXTRACT)
+        for required in (python, app / "bot/control_api.py"):
+            if not required.is_file():
+                if os.name == "nt" and Path(xg_paths.long_path(required)).is_file():
+                    raise _install_path_error()
+                raise install_support.InstallProblem("runtime_missing", "未找到随包 Python 或本机后台。" + install_support.REEXTRACT)
         try:
-            self.data.mkdir(parents=True, exist_ok=True)
-            (self.data / "logs").mkdir(exist_ok=True)
-            self.log = open(self.data / "logs/desktop-backend.log", "ab")
+            logs = Path(xg_paths.long_path(self.data / "logs", force=True))
+            logs.mkdir(parents=True, exist_ok=True)
+            self.log = open(logs / "desktop-backend.log", "ab")
         except OSError as exc:
             issue = install_support.problem(exc, stage="data", default=install_support.DATA_WRITE)
             raise install_support.InstallProblem(issue["code"], issue["message"]) from exc
@@ -608,6 +618,9 @@ class Backend:
         except (psutil.Error, OSError, ValueError):
             parent_ct = 0.0
         env = dict(os.environ)
+        # 随包引导会主动读取 PYTHONPATH；宿主的外部 Python 配置不可混入后台。
+        for key in ("PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP"):
+            env.pop(key, None)
         env.update(SKY_AI_ROOT=str(app), XG_DATA_DIR=str(self.data), XG_PYTHON=str(python),
                    XG_NODE=str(self.root / "runtime/node/node.exe"), PYTHONDONTWRITEBYTECODE="1",
                    QFLY_DATA_DIR=str(self.data / "runtime/runtime-data"),
@@ -621,7 +634,7 @@ class Backend:
         _lifecycle_log(self.data, "backend_started", pid=self.process.pid,
                        parent_pid=os.getpid(), parent_create_time=parent_ct,
                        job_object=bool(self.job))
-        record = self.data / "control/web.json"
+        record = Path(xg_paths.long_path(self.data / "control/web.json"))
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
             if self.process.poll() is not None:
@@ -681,7 +694,7 @@ class Backend:
             record = _read_json(self.data / "control/web.json")
             if record and record.get("pid") == pid:
                 try:
-                    (self.data / "control/web.json").unlink()
+                    Path(xg_paths.long_path(self.data / "control/web.json")).unlink()
                 except OSError:
                     pass
         self.process = None
@@ -750,7 +763,13 @@ def _browser_fallback(backend, data, issue, *, opener=None, notify=None):
     return True
 
 
+def _install_path_error():
+    return install_support.InstallProblem("path_too_long", "小光安装路径过长，随包 Python 无法启动。" + install_support.REEXTRACT)
+
+
 def _windows_exit_error(code):
+    if (code & 0xffffffff) == 0xC0000106:  # STATUS_NAME_TOO_LONG
+        return _install_path_error()
     # Native loader errors usually have an NTSTATUS exit code, not a Win32 errno.
     reason = {0xC0000017: "out of memory", 0xC000009A: "out of memory",
               0xC000012D: "paging file is too small"}.get(code & 0xffffffff)
@@ -770,7 +789,7 @@ def main():
     a = p.parse_args()
     root = bundle_root()
     data = Path(a.data_dir or os.environ.get("XG_DESKTOP_DATA_DIR") or
-                str(Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "XiaoGuangPrivate/data"))
+                xg_paths.default_desktop_data())
     while True:
         code, failure = _run_desktop(a, root, data)
         if not failure or not _retry_message(failure):

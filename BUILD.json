@@ -1,7 +1,7 @@
 {
   "base_version": "1.0.5",
-  "release": "1.0.5-desktop-ui.10.2-terrainfix.33",
-  "client_revision": "r10.2-terrainfix.33",
+  "release": "1.0.5-desktop-ui.10.2-terrainfix.35",
+  "client_revision": "r10.2-terrainfix.35",
   "frontend": "Twilight cloud-sea redesign (night/dawn themes, starfield, motion layer) over preserved r9 controls and APIs",
   "baseline_source_commit": "78f1d73e7b3e73b3f32d0d706405346dc196c590",
   "current_revision_verification": {
@@ -10,13 +10,13 @@
     "external_services_used": false,
     "published": false,
     "source_tests_status": "completed_with_skips",
-    "source_unittest_cases_run": 1283,
-    "source_unittest_cases_passed": 1277,
+    "source_unittest_cases_run": 1353,
+    "source_unittest_cases_passed": 1345,
     "source_unittest_cases_failed": 0,
-    "source_unittest_cases_skipped": 6,
+    "source_unittest_cases_skipped": 8,
     "candidate_live_game_retested": false,
-    "backend_smoke_passed": false,
-    "exe_host_rebuilt": false,
+    "backend_smoke_passed": true,
+    "exe_host_rebuilt": true,
     "source_unittest_cases_restricted": 10
   },
   "inherited_r8_release_record": {
@@ -1669,6 +1669,38 @@
       "failing_modules": []
     },
     "summary": "Clean up old data automatically for every account and by one button",
+    "finished_by": "Codex + Claude",
+    "deployed": false,
+    "published": false
+  },
+  "terrainfix.34": {
+    "date": "2026-12-14",
+    "release": "1.0.5-desktop-ui.10.2-terrainfix.34",
+    "tests": {
+      "modules": 1,
+      "run": 1293,
+      "failed": 0,
+      "skipped": 8,
+      "passed": 1285,
+      "failing_modules": []
+    },
+    "summary": "Fix first-time data setup failing with a missing file",
+    "finished_by": "Codex + Claude",
+    "deployed": false,
+    "published": false
+  },
+  "terrainfix.35": {
+    "date": "2026-12-15",
+    "release": "1.0.5-desktop-ui.10.2-terrainfix.35",
+    "tests": {
+      "modules": 1,
+      "run": 1353,
+      "failed": 0,
+      "skipped": 8,
+      "passed": 1345,
+      "failing_modules": []
+    },
+    "summary": "Buttons no longer blocked by cleanup; full outfit lists; chat prefix options; more robust on varied PCs",
     "finished_by": "Codex + Claude",
     "deployed": false,
     "published": false

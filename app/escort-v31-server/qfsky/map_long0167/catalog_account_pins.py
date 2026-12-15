@@ -14,6 +14,8 @@ import os
 import re
 from pathlib import Path
 
+from ..asset_bootstrap_runtime_v32 import _lp
+
 PINS_FILENAME = 'catalog_account_pins.json'
 # 默认账号的绑定由安装时写入环境变量 XG_DEFAULT_ACCOUNT_BINDING；代码里不写死任何号的 hash。
 # 为空时所有绑定都走注册表/原常量，和原来默认账号的回落路径一致。
@@ -97,7 +99,8 @@ def validate_registry(doc):
 
 def load_registry(path=None):
     """读注册表。文件不存在返回 None；存在但坏了抛 catalog_pin_registry_shape。"""
-    path = Path(path) if path is not None else registry_path()
+    # 暂存目录本身可能不长，拼完注册表文件名后才超过 Windows 路径上限。
+    path = Path(_lp(path if path is not None else registry_path()))
     if path.is_symlink():
         _fail()
     if not path.exists():

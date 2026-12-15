@@ -113,6 +113,7 @@ class EscortAcceptanceTests(unittest.TestCase):
         node.body = [copy.deepcopy(n) for n in cls.body if isinstance(n, ast.FunctionDef) and n.name in ('_respond_locked', '_post_game_chat', 'send')]
         env = {'travel_chat_v25': travel,
                'time': types.SimpleNamespace(monotonic=lambda: self.clock.mono, sleep=self.clock.sleep),
+               'localize_hints': lambda text: text,
                'FORBIDDEN_WORDS': {}, '_pose_sitting': lambda _: True, '_pose_state': lambda: {},
                'personas': types.SimpleNamespace(active=lambda: {'display_name': 'fixture'}),
                'log': lambda *a, **kw: None, 'SkyApiError': type('FixtureApiError', (Exception,), {})}

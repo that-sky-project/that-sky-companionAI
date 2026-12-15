@@ -35,10 +35,12 @@ try:
     # 的 DATA/BOT_CODE/python_exe；服务器上这些常量仍然等于原路径。
     sys.path.insert(0, str(_APP))
     import xg_paths as _xg_paths
+    _io_path = _xg_paths.long_path
     ROOT = Path(_xg_paths.DATA)
     _PY_DEFAULT = Path(_xg_paths.python_exe())
     _BOT_DEFAULT = Path(_xg_paths.BOT_CODE)
 except Exception:
+    _io_path = os.fspath
     _PY_DEFAULT = ROOT / ".venv/bin/python"
     _BOT_DEFAULT = ROOT / "bot"
 CONTROL = ROOT / "control"
@@ -81,18 +83,18 @@ def cache_clear():
 # ---------- 账号库 ----------
 def _items():
     try:
-        data = json.loads(ACCOUNTS.read_text(encoding="utf-8"))
+        data = json.loads(Path(_io_path(ACCOUNTS)).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return []
     items = data if isinstance(data, list) else (data.get("accounts", data) if isinstance(data, dict) else [])
     items = list(items.values()) if isinstance(items, dict) else items
-    return [x for x in items if isinstance(x, dict)]
+    return [x for x in items if isinstance(x, dict)] if isinstance(items, list) else []
 
 
 def active_id():
     try:
-        v = ACTIVE_FILE.read_text(encoding="utf-8").strip()
-    except OSError:
+        v = Path(_io_path(ACTIVE_FILE)).read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeError):
         v = ""
     return v or DEFAULT_ACCOUNT
 
@@ -116,9 +118,9 @@ def account_by_id(account_id):
 
 def owner_uuid():
     try:
-        v = OWNER_FILE.read_text(encoding="utf-8").strip()
+        v = Path(_io_path(OWNER_FILE)).read_text(encoding="utf-8").strip()
         return v if UUID_RE.fullmatch(v) else DEFAULT_OWNER
-    except OSError:
+    except (OSError, UnicodeError):
         return DEFAULT_OWNER
 
 
@@ -156,7 +158,7 @@ def state_dir(account_id=None, root=None):
     base = Path(root) if root else ROOT
     if aid == DEFAULT_ACCOUNT:
         return base / "control"
-    d = base / "control/accounts" / aid
+    d = Path(_io_path(base / "control/accounts" / aid))
     d.mkdir(parents=True, exist_ok=True, mode=0o700)
     try:
         os.chmod(d, 0o700)
@@ -170,7 +172,7 @@ def recorded_maps(uuid):
     if not uuid:
         return []
     try:
-        maps = (json.loads(PROFILES.read_text(encoding="utf-8")) or {}).get("maps") or {}
+        maps = (json.loads(Path(_io_path(PROFILES)).read_text(encoding="utf-8")) or {}).get("maps") or {}
     except (OSError, ValueError):
         return []
     out = []
@@ -190,7 +192,7 @@ def real_recorded_maps(uuid):
     if not uuid:
         return []
     try:
-        maps = (json.loads(PROFILES.read_text(encoding="utf-8")) or {}).get("maps") or {}
+        maps = (json.loads(Path(_io_path(PROFILES)).read_text(encoding="utf-8")) or {}).get("maps") or {}
     except (OSError, ValueError):
         return []
     out = []

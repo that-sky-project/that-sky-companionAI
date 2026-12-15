@@ -177,7 +177,7 @@ class ProbeTests(unittest.TestCase):
         self.addCleanup(xg_paths._NODE_VERSION_CACHE.clear)
 
     def test_probe_is_cached_by_file_identity(self):
-        with mock.patch.object(xg_paths.subprocess, "run", return_value=types.SimpleNamespace(returncode=0, stdout="v22.1.2\n")) as run:
+        with mock.patch.object(xg_paths._node_exec(), "run", return_value=types.SimpleNamespace(returncode=0, stdout="v22.1.2\n")) as run:
             self.assertEqual(xg_paths._probe_node_version(self.path), (22, "v22.1.2"))
             self.assertEqual(xg_paths._probe_node_version(self.path), (22, "v22.1.2"))
             run.assert_called_once()
@@ -189,7 +189,7 @@ class ProbeTests(unittest.TestCase):
         for result in (types.SimpleNamespace(returncode=1, stdout="v22.0.0"),
                        types.SimpleNamespace(returncode=0, stdout="this is not Node")):
             xg_paths._NODE_VERSION_CACHE.clear()
-            with mock.patch.object(xg_paths.subprocess, "run", return_value=result):
+            with mock.patch.object(xg_paths._node_exec(), "run", return_value=result):
                 with self.assertRaises(xg_paths.NodeResolutionError) as ctx:
                     xg_paths._probe_node_version(self.path)
                 self.assertEqual(ctx.exception.code, "node_unusable")
@@ -197,7 +197,7 @@ class ProbeTests(unittest.TestCase):
     def test_timeout_and_oserror_are_safe_and_bounded(self):
         for error in (OSError("private-path-marker"), subprocess.TimeoutExpired("synthetic", 3)):
             xg_paths._NODE_VERSION_CACHE.clear()
-            with mock.patch.object(xg_paths.subprocess, "run", side_effect=error) as run:
+            with mock.patch.object(xg_paths._node_exec(), "run", side_effect=error) as run:
                 with self.assertRaises(xg_paths.NodeResolutionError) as ctx:
                     xg_paths._probe_node_version(self.path)
                 self.assertEqual(ctx.exception.code, "node_unusable")
@@ -205,7 +205,7 @@ class ProbeTests(unittest.TestCase):
                 self.assertEqual(run.call_args.kwargs["timeout"], 3)
 
     def test_probe_failure_is_briefly_cached(self):
-        with mock.patch.object(xg_paths.subprocess, "run", side_effect=OSError("fixture")) as run:
+        with mock.patch.object(xg_paths._node_exec(), "run", side_effect=OSError("fixture")) as run:
             for _ in range(2):
                 with self.assertRaises(xg_paths.NodeResolutionError):
                     xg_paths._probe_node_version(self.path)

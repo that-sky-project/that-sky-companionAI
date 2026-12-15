@@ -168,12 +168,19 @@ def _dedupe_parents(rows):
     for row in rows:
         tail = row.get("argv")[1:] if isinstance(row.get("argv"), list) else None
         parent = _parent_pid(row["pid"])
-        while parent:
+        # Windows 可能复用已经退出的父 PID。循环/过深时保留当前行，
+        # 既不让进程枚举挂住，也不把自己当成重复的父进程。
+        seen = {row["pid"]}
+        candidate = None
+        while parent and parent not in seen and len(seen) <= 256:
+            seen.add(parent)
             other = by_pid.get(parent)
-            if other is not None and isinstance(other.get("argv"), list) and other["argv"][1:] == tail:
-                drop.add(parent)
-                break
+            if (candidate is None and other is not None and isinstance(other.get("argv"), list)
+                    and other["argv"][1:] == tail):
+                candidate = parent
             parent = _parent_pid(parent)
+        if not parent and candidate is not None:
+            drop.add(candidate)
     return [r for r in rows if r["pid"] not in drop]
 
 

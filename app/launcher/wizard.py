@@ -61,7 +61,8 @@ def _wizard():
     if not isinstance(w, dict):
         w = {}
     w.setdefault("version", WIZARD_VERSION)
-    w.setdefault("steps", {})
+    if not isinstance(w.get("steps"), dict):
+        w["steps"] = {}
     return w
 
 
@@ -138,7 +139,7 @@ def onboarding_status():
         {"id": "starter", "title": "准备开局数据", "done": ready,
          "hint": "" if ready else DOWNLOAD_GUIDE},
         {"id": "ai", "title": "AI 接口", "done": bool(accepted and _ai_configured())},
-        {"id": "owner", "title": "选择主人", "done": xg_paths.OWNER_UUID.is_file()},
+        {"id": "owner", "title": "选择主人", "done": Path(xg_paths.long_path(xg_paths.OWNER_UUID)).is_file()},
     ]
     complete = bool(_wizard().get("completed_at") and
                     all(row["done"] for row in rows if row["id"] != "service"))
@@ -188,8 +189,7 @@ def login_done():
         if not acc:
             return {"ok": False, "message": "账号库里的号没有编号，请重新登录一次"}
         f = xg_paths.CONTROL / "active_account"
-        f.parent.mkdir(parents=True, exist_ok=True)
-        f.write_text(acc + "\n", encoding="utf-8")
+        xg_paths.write_text(f, acc + "\n")
     mark("login", True, detail={"account": acc}, message="已登录：" + acc)
     return {"ok": True, "account": acc}
 
@@ -211,8 +211,7 @@ def owner_done(uuid, title="", persona=""):
         ok, why = owner_title.set_title(str(title))
         if not ok:
             return {"ok": False, "message": why}
-    xg_paths.OWNER_UUID.parent.mkdir(parents=True, exist_ok=True)
-    xg_paths.OWNER_UUID.write_text(uuid + "\n", encoding="utf-8")
+    xg_paths.write_text(xg_paths.OWNER_UUID, uuid + "\n")
     if persona:
         try:
             xg_exec.run([xg_paths.python_exe(), "-B", str(xg_paths.BOT_CODE / "personas.py"),

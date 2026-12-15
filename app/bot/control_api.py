@@ -64,7 +64,109 @@ import wizard                                     # noqa: E402  W4：首次安�
 COOKIE = "xg_token"
 LOG_EVENTS = {"heard", "said", "emote", "control", "not_replied", "offer_to_me", "offer_accept_requested",
               "offer_denied", "offer_expired", "friend_add", "friend_code_shared", "outfit_read", "reply_fixed"}
-LOCK = threading.Lock()
+
+_AI_QUERIES = {"/ai/test": (threading.Lock(), "测试 AI 连接"),
+               "/ai/models": (threading.Lock(), "查询 AI 模型列表")}
+_OPERATIONS = {
+    "/login/send-sms": "发送验证码", "/login/verify": "验证登录", "/login/email": "登录账号",
+    "/login/confirm-sms": "确认短信登录", "/api/auth-service/continue": "确认登录",
+    "/renew": "续期账号", "/accounts/renew": "续期账号", "/accounts/select": "切换账号",
+    "/accounts/delete": "删除账号", "/accounts/remark": "修改账号备注",
+    "/api/accounts/auto-renew": "保存自动续期设置",
+    "/start": "上线", "/go": "上线或换图", "/restart": "重新上线", "/stop": "下线",
+    "/api/restart_service": "重启后台", "/chat/restart": "重启聊天",
+    "/api/device/ensure": "检查设备", "/api/device/register": "注册设备",
+    "/api/wizard/starter/start": "安装开局数据", "/api/wizard/starter/bundle": "处理开局数据",
+    "/api/old-data": "清理旧数据", "/api/autostart": "设置开机启动",
+    "/ai": "保存 AI 设置", "/memory/reset": "清空记忆", "/api/chat/send": "发送聊天消息",
+    "/owner": "设置主人", "/owner/title": "处理称呼", "/chat/trigger": "设置聊天前缀",
+}
+
+
+def _operation(api, data):
+    if api == "/api/old-data" and data.get("action") == "preview":
+        return "统计旧数据"
+    if api in _OPERATIONS:
+        return _OPERATIONS[api]
+    for prefix, label in (("/api/starter-terrain/", "处理地图地形"), ("/api/wizard/", "保存向导设置"),
+                          ("/personas/", "处理人设")):
+        if api.startswith(prefix):
+            return label
+    return "处理本地操作"
+
+
+class _OperationLock:
+    """同一时间只有一个所有者。只有自动清理接受让路请求，前台操作之间绝不排队。"""
+    HANDOFF_SECONDS = 3.0
+    _AUTO = object()
+
+    def __init__(self):
+        self._condition = threading.Condition()
+        self._owner = None
+        self._waiting = None
+        self.interrupt = threading.Event()
+
+    def automatic(self):
+        with self._condition:
+            if self._owner or self._waiting:
+                return False
+            self.interrupt.clear()
+            self._owner = self._AUTO
+            return True
+
+    def pause_automatic(self):
+        # 不需要操作锁的按钮也让后台停手，但不等磁盘、不占交接位。
+        with self._condition:
+            if self._owner is self._AUTO:
+                self.interrupt.set()
+
+    def request(self, api, data):
+        label = _operation(api, data)
+        with self._condition:
+            if self._owner is self._AUTO and not self._waiting:
+                # 原子预留唯一的交接位；即使清理已退出，第二次点击也不能插队。
+                self._waiting = label
+                self.interrupt.set()
+                try:
+                    if not self._condition.wait_for(lambda: not self._owner, self.HANDOFF_SECONDS):
+                        raise TimeoutError("正在暂停自动清理，磁盘仍在响应。本次操作未执行，请稍后重试。")
+                finally:
+                    self._waiting = None
+            if self._waiting or self._owner:
+                return f"正在{self._waiting or self._owner}，请稍候"
+            self._owner = label
+            return None
+
+    def acquire(self, blocking=True, timeout=-1):
+        with self._condition:
+            limit = self.HANDOFF_SECONDS if timeout < 0 else timeout
+            if not self._condition.wait_for(lambda: not (self._owner or self._waiting), limit if blocking else 0):
+                return False
+            self._owner = "处理本地操作"
+            return True
+
+    def locked(self):
+        with self._condition:
+            return bool(self._owner or self._waiting)
+
+    def release(self):
+        with self._condition:
+            if not self._owner:
+                raise RuntimeError("release unlocked lock")
+            self._owner = None
+            self._condition.notify_all()
+
+    def __enter__(self):
+        if not self.acquire():
+            raise TimeoutError("正在处理本地操作，请稍候")
+        return self
+
+    def __exit__(self, *_):
+        self.release()
+
+
+LOCK = _OperationLock()
+
 PARENT_CHECK_SECONDS = 2.5
 PARENT_PID_ENV = "XG_PARENT_PID"
 PARENT_CREATE_ENV = "XG_PARENT_CREATE_TIME"
@@ -139,10 +241,9 @@ def chat_running() -> bool:
 def _cleanup_online() -> bool:
     """Process-only maintenance gate; do not load account/AI configuration."""
     try:
-        return bool(xg_runtime.pids() or chat_running()
-                    or xg_proc.find_any_script(xg_runtime.GO_SCRIPTS)
-                    or xg_proc.find_any_script(("launcher/supervisor_sixhour.py",
-                                               "candidate_supervisor_sixhour_v22.py")))
+        scripts = (xg_runtime.RUN_SCRIPTS + xg_runtime.GO_SCRIPTS +
+                   ("bot/ai_companion.py", "launcher/supervisor_sixhour.py", "candidate_supervisor_sixhour_v22.py"))
+        return bool(xg_proc.find_any_script(scripts))
     except Exception:
         return True  # An unverified offline state must never permit data moves.
 
@@ -283,11 +384,13 @@ def status():
 def _run(args, stdin=None, timeout=120):
     try:
         r = xg_exec.run([str(xg_paths.python_exe()), "-B", *map(str, args)], cwd=str(xg_paths.APP),
-                        input=stdin, capture_output=True, text=True, timeout=timeout,
-                        env=dict(os.environ, PYTHONPATH=os.pathsep.join(
+                        input=stdin, capture_output=True, text=True, encoding="utf-8", timeout=timeout,
+                        env=dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONPATH=os.pathsep.join(
                             [str(xg_paths.BOT_CODE), str(xg_paths.QFSKY_CODE.parent),
                              str(xg_paths.SRC), str(xg_paths.APP)])))
         return r.returncode, (r.stdout or "") + (r.stderr or "")
+    except UnicodeError:
+        return -1, "账号或本地工具返回的文字编码无效。"
     except (OSError, subprocess.TimeoutExpired) as exc:
         return -1, str(exc)
 
@@ -306,6 +409,67 @@ def _last_json(text):
 def account_cmd(cmd, payload=None):
     code, out = _run([BOT / "account_login.py", cmd], stdin=json.dumps(payload or {}, ensure_ascii=False), timeout=390 if cmd == "renew" else 195)
     return _last_json(out) or {"ok": False, "message": "账号工具没有返回结果：" + out[-160:]}
+
+
+# 切号原有的 Client.session 校验没有可见的超时参数。沿用账号工具的
+# 进程边界，输入只走 stdin，结果只传成功标志或错误码，不传会话内容。
+_CHECK_SWITCH = """
+import json, sys
+sys.path[:0] = sys.argv[1:]
+from xg_auth_client import Client, AuthError
+try:
+    Client().session(json.load(sys.stdin))
+except AuthError as exc:
+    print(json.dumps({"ok": False, "error": exc.code}))
+    sys.exit(2)
+else:
+    print(json.dumps({"ok": True}))
+"""
+
+
+_ERROR_HINTS = {
+    "account_deleted": "该账号已删除，请刷新账号列表并选择其他账号。",
+    "account_not_found": "没有找到该账号，请刷新账号列表。",
+    "auth_service_unavailable": "暂时无法连接账号服务，请检查网络后重试。",
+    "session_expired": "登录状态已过期，请重新登录。",
+    "identity_session_invalid": "服务登录已失效，请重新登录。",
+    "lease_conflict": "账号正被占用，请在其他设备下线后重试。",
+    "account_in_use": "账号正在使用中，请下线后重试。",
+    "renew_backoff": "续期请求过于频繁，请稍后重试。",
+    "forbidden": "登录状态无效，请从客户端重新打开页面。",
+    "origin": "请求来源无效，请从客户端重新打开页面。",
+    "token_used": "启动链接已使用，请从客户端重新打开页面。",
+    "not_found": "没有找到请求的内容，请刷新页面。",
+    "bad_json": "请求格式不正确，请刷新页面后重试。",
+    "bad_length": "请求长度不正确，请检查输入后重试。",
+    "invalid_request": "请求参数不正确，请检查输入后重试。",
+}
+
+
+def _failure_hint(obj):
+    """保留机器码和已有中文提示，兼容旧工具只在续期文案中返回机器码。"""
+    message = str(obj.get("message") or "").strip()
+    match = re.fullmatch(r"(?:续期未完成[：:]\s*)?([A-Za-z][A-Za-z0-9_.-]{0,95})", message)
+    if not match and re.search(r"[一-鿿]", message):
+        return obj
+    error = obj.get("error") or obj.get("code")
+    if match and not error:
+        error = match.group(1)
+        obj = dict(obj, error=error)
+    hint = _ERROR_HINTS.get(str(error))
+    if not hint and isinstance(error, str) and re.search(r"[一-鿿]", error):
+        hint = error
+    return dict(obj, message=hint or "操作未完成，请检查输入或稍后重试。")
+
+
+def _check_switch(identity):
+    code, out = _run(["-c", _CHECK_SWITCH, xg_paths.APP, BOT], stdin=json.dumps(identity), timeout=45)
+    result = _last_json(out) if code in (0, 2) else None
+    if not isinstance(result, dict):
+        return "账号检查超时或服务不可用，未切换账号。"
+    if code != 0 or result != {"ok": True}:
+        return result.get("error") or "账号检查失败，未切换账号。"
+    return None
 
 
 def persona_cmd(*args, stdin=None):
@@ -369,8 +533,9 @@ def renew_account(identity):
     if pending and pending.get("account") == identity:
         return {"ok": False, "error": "renew_in_progress", "message": "该账号正在上线或换图，请等待此次启动结束后再续期。"}
     out = account_cmd("renew", {"account": identity})
-    if out.get("ok"):
-        xg_account.cache_clear()
+    if not out.get("ok"):
+        return _failure_hint(out)
+    xg_account.cache_clear()
     return out
 
 
@@ -380,7 +545,7 @@ def renew(attempts=1):
         Client().renew(xg_account.active_id())
         return True, "私有服务已完成续期，运行凭据已同步"
     except AuthError as exc:
-        return False, "续期未完成：" + exc.code
+        return False, "续期未完成：" + _failure_hint({"error": exc.code})["message"]
 
 
 def stop_little_light():
@@ -537,6 +702,7 @@ def _special_home_link(body):
 
 
 class Handler(BaseHTTPRequestHandler):
+    timeout = 10.0  # 包括持锁期间的响应头/响应体写入，断开的页面不能无限占用操作位。
     server_version = "xiaoguang-local"
     protocol_version = "HTTP/1.1"
     server_token = ""
@@ -548,6 +714,8 @@ class Handler(BaseHTTPRequestHandler):
 
     # -- 输出
     def reply(self, code, obj, headers=None):
+        if isinstance(obj, dict) and (code >= 400 or obj.get("ok") is False):
+            obj = _failure_hint(obj)
         body = json.dumps(obj, ensure_ascii=False).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -806,7 +974,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200, {"ok": True, "already": True})
             if data.get("accepted") is not True:
                 return self.reply(400, {"ok": False, "message": "要先勾选同意才能继续"})
-            wizard.accept_consent(self.server.server_address[1])
+            try:
+                wizard.accept_consent(self.server.server_address[1])
+            except OSError:
+                return self.reply(500, {"ok": False, "error": "consent_write_failed",
+                                        "message": "未能保存风险确认，请检查配置文件占用、写入权限和磁盘空间后重试。"})
             return self.reply(200, {"ok": True})
         if _retired_resource_route(api):
             return self.reply(410, _retired_resource_reply())
@@ -814,12 +986,27 @@ class Handler(BaseHTTPRequestHandler):
                    "/api/wizard/starter/plan", "/api/wizard/starter/bundle", "/api/wizard/ai/done", "/api/wizard/owner", "/api/wizard/finish"}:
             if not consent_ok():
                 return self.reply(409, {"ok": False, "code": "risk_required", "message": wizard.RISK_REQUIRED})
+        if (api in ("/ai/test", "/ai/models", "/api/auth-service/config", "/api/quit", "/api/wizard/starter/cancel")
+                or api.startswith("/api/service-account/")):
+            LOCK.pause_automatic()
         if api.startswith("/api/service-account/"):
             import xg_service_identity
             busy = bool(xg_proc.find_script("bot/long_runner.py") or chat_running())
             code, result = xg_service_identity.handle(api[len("/api/service-account/"):], payload=data, busy=busy)
             return self.reply(code, result)
-        if api.startswith("/api/auth-service/"):
+        if api in ("/ai/test", "/ai/models"):
+            gate, label = _AI_QUERIES[api]
+            if not gate.acquire(blocking=False):
+                return self.reply(409, {"ok": False, "error": "busy", "message": f"正在{label}，请稍候"})
+            try:
+                query = llm_providers.test_for if api == "/ai/test" else llm_providers.models_for
+                result = query(data)
+            except (ValueError, subprocess.TimeoutExpired):
+                return self.reply(400, {"ok": False, "message": label + "失败，请稍后重试。"})
+            finally:
+                gate.release()
+            return self.reply(200, result)
+        if api in ("/api/auth-service/config", "/api/auth-service/job"):
             from xg_auth_client import Client, AuthError, configure
             try:
                 if api == "/api/auth-service/config":
@@ -832,12 +1019,6 @@ class Handler(BaseHTTPRequestHandler):
                 if api == "/api/auth-service/job":
                     out = Client().request("GET", "/v1/login-jobs/" + str(data.get("job_id", "")))
                     return self.reply(200, out)
-                if api == "/api/auth-service/continue":
-                    if data.get("kind") == "upload_sms":
-                        out = account_cmd("confirm", {"ticket": data.get("job_id", "")})
-                    else:
-                        out = account_cmd("verify", {"pending": data.get("job_id", ""), "code": data.get("code", "")})
-                    return self.reply(200 if out.get("ok") else 400, out)
             except AuthError as exc:
                 return self.reply(400, {"ok": False, "error": exc.code})
 
@@ -846,24 +1027,13 @@ class Handler(BaseHTTPRequestHandler):
             _request_shutdown("api_quit")
             return self.reply(200, {"ok": True, "message": "小光和后台正在退出，可以关掉这个页面了。"})
 
-        if api.startswith("/api/starter-terrain/"):
-            import starter_setup
-            if not LOCK.acquire(blocking=False):
-                return self.reply(409, {"ok": False, "message": "资源正在处理，请稍后重试。"})
-            try:
-                if starter_setup.busy():
-                    return self.reply(409, {"ok": False, "message": "开局数据正在准备，请稍后重试。"})
-                code, result = _terrain_jobs().act(api[len("/api/starter-terrain/"):], data)
-                return self.reply(code, result)
-            finally:
-                LOCK.release()
-
         if api == "/api/wizard/starter/plan":
             import starter_setup
             if data.get("background") is True and data.get("planId") is not None:
                 # Status only: no service request, approval consumption, or process enumeration.
                 result = starter_setup.background_plan(data["planId"])
                 return self.reply(200 if result.get("ok") else 409, result)
+            LOCK.pause_automatic()
             if _cleanup_online() or _cleanup_busy():
                 return self.reply(409, {"ok": False, "message": "请先下线，并等待当前资源任务结束。"})
             result = (starter_setup.background_plan(data.get("planId")) if data.get("background") is True
@@ -874,9 +1044,31 @@ class Handler(BaseHTTPRequestHandler):
             result = starter_setup.cancel()
             return self.reply(200 if result.get("ok") else 409, result)
 
-        if not LOCK.acquire(blocking=False):
-            return self.reply(409, {"error": "busy", "message": "上一个操作还没完成"})
+        if hasattr(LOCK, "request"):
+            try:
+                conflict = LOCK.request(api, data)
+            except TimeoutError as exc:
+                return self.reply(503, {"ok": False, "error": "cleanup_timeout", "message": str(exc)})
+        else:  # 也兼容嵌入方提供的普通互斥锁。
+            conflict = "正在处理本地操作，请稍候" if not LOCK.acquire(blocking=False) else None
+        if conflict:
+            return self.reply(409, {"ok": False, "error": "busy", "message": conflict})
         try:
+            if api == "/api/auth-service/continue":
+                from xg_auth_client import AuthError
+                try:
+                    if data.get("kind") == "upload_sms":
+                        out = account_cmd("confirm", {"ticket": data.get("job_id", "")})
+                    else:
+                        out = account_cmd("verify", {"pending": data.get("job_id", ""), "code": data.get("code", "")})
+                    return self.reply(200 if out.get("ok") else 400, out)
+                except AuthError as exc:
+                    return self.reply(400, {"ok": False, "error": exc.code})
+            if api.startswith("/api/starter-terrain/"):
+                import starter_setup
+                if starter_setup.busy():
+                    return self.reply(409, {"ok": False, "message": "开局数据正在准备，请稍后重试。"})
+                return self.reply(*_terrain_jobs().act(api[len("/api/starter-terrain/"):], data))
             if api == "/api/chat/send":
                 from desktop_chat import decode_send, handle
                 try:
@@ -1116,10 +1308,6 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     out["message"] = "已保存，但还没配齐（服务商/地址/模型/Key），聊天暂时用不了。"
                 return self.reply(200, out)
-            if api == "/ai/models":
-                return self.reply(200, llm_providers.models_for(data))
-            if api == "/ai/test":
-                return self.reply(200, llm_providers.test_for(data))
             if api == "/chat/restart":
                 code_, out = _run([xg_paths.LAUNCHER / "xg_ctl.py", "restart-chat"], timeout=90)
                 doc = _last_json(out) or {}
@@ -1200,8 +1388,7 @@ class Handler(BaseHTTPRequestHandler):
                 uuid = str(data.get("uuid") or "").strip()
                 if not xg_account.UUID_RE.fullmatch(uuid):
                     return self.reply(400, {"ok": False, "message": "uuid 形状不对"})
-                xg_paths.OWNER_UUID.parent.mkdir(parents=True, exist_ok=True)
-                xg_paths.OWNER_UUID.write_text(uuid + "\n", encoding="utf-8")
+                xg_paths.write_text(xg_paths.OWNER_UUID, uuid + "\n")
                 return self.reply(200, {"ok": True, "message": "已设为主人，下次上线生效"})
             if api == "/accounts/select":
                 import starter_setup
@@ -1209,20 +1396,21 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply(409, {"ok": False, "message": "请等待开局数据安装完成或取消下载后再切换账号。"})
                 if xg_runtime.going():
                     return self.reply(409, {"ok": False, "error": "startup_pending", "message": "正在上线或换图，请稍后再切换账号。"})
-                from xg_auth_client import Client, AuthError
-                try:
-                    Client().session(str(data.get("account", "")))
-                except AuthError as exc:
-                    return self.reply(400, {"ok": False, "message": exc.code})
                 acc_id = str(data.get("account") or "")
+                problem = _check_switch(acc_id)
+                if problem:
+                    return self.reply(400, _failure_hint({"ok": False, "message": problem}))
                 row = xg_account.account_by_id(acc_id)
                 if row is None:
                     return self.reply(400, {"ok": False, "message": "没有这个账号"})
                 banned, until = xg_account.ban_status(row)
                 if banned:
                     return self.reply(409, {"ok": False, "message": "这个号被封了，不能切"})
-                xg_paths.ACTIVE_ACCOUNT.parent.mkdir(parents=True, exist_ok=True)
-                xg_paths.ACTIVE_ACCOUNT.write_text(acc_id + "\n", encoding="utf-8")
+                try:
+                    xg_paths.write_text(xg_paths.ACTIVE_ACCOUNT, acc_id + "\n")
+                except OSError:
+                    return self.reply(500, {"ok": False, "error": "account_write_failed",
+                                            "message": "无法保存当前账号，未切换。请检查文件占用、写入权限和磁盘空间。"})
                 xg_account.cache_clear()
                 xg_runtime.refresh(acc_id)
                 kill_chats()
@@ -1239,6 +1427,9 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(404, {"error": "not_found"})
         except (ValueError, subprocess.TimeoutExpired) as exc:
             return self.reply(400, {"ok": False, "message": str(exc)[:200]})
+        except OSError:
+            return self.reply(500, {"ok": False, "error": "local_io_failed",
+                                    "message": "本地读写失败，请检查文件占用、权限和磁盘空间。"})
         finally:
             LOCK.release()
 
@@ -1247,24 +1438,29 @@ def _write_web_json(port, token):
     doc = {"port": int(port), "token": token, "cookie_name": COOKIE, "pid": os.getpid(),
            "create_time": (xg_proc.identity(os.getpid()) or {}).get("create_time"),
            "started": time.strftime("%Y-%m-%dT%H:%M:%S"), "version": 1}
-    xg_paths.CONTROL.mkdir(parents=True, exist_ok=True)
     xg_paths.write_json(xg_paths.WEB_JSON, doc)
 
 
 def _monitor_loop(stop_evt):
     """自动清理在任务空闲且离线时才运行。"""
-    from starter_cleanup import sweep
+    import starter_cleanup
     import starter_setup
+
+    def busy():
+        return _cleanup_busy() or _cleanup_online()
 
     while not stop_evt.is_set():
         try:
-            if LOCK.acquire(blocking=False):
+            if (not LOCK.locked() and consent_ok()
+                    and starter_cleanup.automatic_due(xg_paths.DATA, starter_setup.account_snapshot,
+                                                      current_game=xg_paths.GAME_VERSION, busy=busy)
+                    and LOCK.automatic()):
                 try:
-                    if consent_ok():
-                        sweep(xg_paths.DATA,
-                              starter_setup.account_snapshot() or (),
-                              current_game=xg_paths.GAME_VERSION,
-                              busy=lambda: _cleanup_online() or _cleanup_busy())
+                    # 锁外只做跳过判断；此处重新读取账号、离线状态和所有删除凭据。
+                    if consent_ok() and not LOCK.interrupt.is_set():
+                        starter_cleanup.sweep(xg_paths.DATA, starter_setup.account_snapshot() or (),
+                                              current_game=xg_paths.GAME_VERSION, busy=busy,
+                                              interrupted=lambda: LOCK.interrupt.is_set() or stop_evt.is_set())
                 finally:
                     LOCK.release()
         except Exception:
@@ -1285,12 +1481,12 @@ def main(argv=None):
     if not token:
         # 服务器兼容：sky-play 读 DATA/control/api.token（同一份）。没有就生成。
         try:
-            token = (xg_paths.CONTROL / "api.token").read_text(encoding="utf-8").strip()
+            token = Path(xg_paths.long_path(xg_paths.CONTROL / "api.token")).read_text(encoding="utf-8").strip()
         except OSError:
             token = ""
         if not token:
             token = secrets.token_urlsafe(24)
-            (xg_paths.CONTROL / "api.token").write_text(token + "\n", encoding="utf-8")
+            xg_paths.write_text(xg_paths.CONTROL / "api.token", token + "\n")
             xg_paths.private(xg_paths.CONTROL / "api.token")
     Handler.server_token = token
     Handler.started_at = time.time()
@@ -1308,12 +1504,17 @@ def main(argv=None):
             def _restart_bot_soon():
                 time.sleep(2.0)
                 try:
-                    if not consent_ok():
+                    if LOCK.request("/restart", {}):
                         return
-                    stop_little_light()
-                    time.sleep(1.0)
-                    _cur = status()
-                    go_map(int(_cur.get("map") or xg_runtime.HOME))
+                    try:
+                        if not consent_ok() or _cleanup_busy():
+                            return
+                        stop_little_light()
+                        time.sleep(1.0)
+                        _cur = status()
+                        go_map(int(_cur.get("map") or xg_runtime.HOME))
+                    finally:
+                        LOCK.release()
                 except Exception:
                     pass
             threading.Thread(target=_restart_bot_soon, daemon=True).start()
@@ -1334,7 +1535,7 @@ def main(argv=None):
         try:
             doc = xg_paths.read_json(xg_paths.WEB_JSON, None)
             if isinstance(doc, dict) and doc.get("pid") == os.getpid():
-                xg_paths.WEB_JSON.unlink()
+                Path(xg_paths.long_path(xg_paths.WEB_JSON)).unlink()
         except OSError:
             pass
         try:

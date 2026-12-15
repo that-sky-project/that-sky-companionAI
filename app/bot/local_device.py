@@ -18,7 +18,7 @@ def status_all():
 
 
 def ensure(platform="android", force=False):
-    Client().request("GET", "/v1/health")
+    Client().request("GET", "/v1/health", timeout=15)
     return status(platform)
 
 

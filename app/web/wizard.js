@@ -438,7 +438,7 @@
   async function selectGameAccount() {
     const account = $("wz-account-choice").value;
     if (!account) return false;
-    const r = await api("/xiaoguang/accounts/select", { method: "POST", body: {account}, timeoutMs: 30000 });
+    const r = await api("/xiaoguang/accounts/select", { method: "POST", body: {account}, timeoutMs: 60000 });
     $("wz-account-msg").textContent = r.message || (r.ok ? "已选择" : "未能选择，请重试。");
     if (!r.ok) return false;
     resetOffer();
@@ -649,9 +649,9 @@
     const refreshButton = $("wz-friends-refresh");
     if (button) button.disabled = true;
     if (refreshButton) refreshButton.disabled = true;
-    $("wz-friends-msg").textContent = "正在恢复会话，请等待；此操作只提交一次，最多约 6 分钟。";
+    $("wz-friends-msg").textContent = "正在恢复会话，请等待；此操作只提交一次，最多约 7 分钟。";
     try {
-      const r = await api("/renew", { method: "POST", body: { confirm: true, source: "friends" } });
+      const r = await api("/renew", { method: "POST", body: {}, timeoutMs: 420000 });
       if (!r.ok) {
         $("wz-friends-msg").textContent = r.message || r.detail || "恢复未完成，请查看登录验证提示。";
         return;

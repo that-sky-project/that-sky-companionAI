@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from hashlib import sha256
+from itertools import chain
 import json
 import os
 from pathlib import Path, PureWindowsPath
@@ -43,6 +44,17 @@ MAX_AGE = 14 * 24 * 3600
 MAX_LOG_BYTES = 64 * 1024**2
 _SWEEP_INTERVAL = 120
 _LAST = {}
+_AUTO_LIMIT = 900
+_MANUAL_LIMIT = 570
+_RETIRING = ".xg-retiring.json"
+
+
+class _Paused(Exception):
+    """Leave the writer and API locks normally. Never reuse a partial verification."""
+
+
+def _noop():
+    pass
 
 
 def _name(value, rule):
@@ -71,7 +83,7 @@ def _under(root, relative=Path("."), hardlinks=False):
         raise ValueError("cleanup_data_root")
     if os.name == "nt":
         from xg_paths import long_path
-        base = Path(long_path(base))
+        base = Path(long_path(base, force=True))
     p = base / relative
     for parent in [*reversed(p.parents), p]:
         try:
@@ -107,16 +119,22 @@ def _write(root, relative, value):
             f.write(json.dumps(value, separators=(",", ":")).encode("ascii"))
             f.flush()
             os.fsync(f.fileno())
-        os.replace(temp, p)
+        from xg_paths import _replace_retry
+        _replace_retry(temp, p, attempts=5, delay=0.025)
     finally:
         temp.unlink(missing_ok=True)
 
 
-def _pack_state(root, *, verify_files=False):
+def _pack_state(root, *, verify_files=False, check=_noop):
     from xg_gamedata import pack_download
     if _under(root, PACKS / "pending.json").exists():
         raise ValueError("cleanup_pack_pending")
     raw = _read(root, PACKS / "index.json", 64 * 1024**2)
+    if verify_files:
+        # 事务收据依赖索引摘要。Windows 原位改写可能保留全部缓存键，删除前以实读字节复核。
+        from xg_gamedata import bootstrap
+        if sha256(raw).hexdigest() != bootstrap.pack_generation(root):
+            raise ValueError("cleanup_pack_index")
     doc = json.loads(raw)
     info = doc["manifest"]
     pack_download._manifest(info)
@@ -126,12 +144,14 @@ def _pack_state(root, *, verify_files=False):
         raise ValueError("cleanup_pack_index")
     kept = set()
     for pid, row in records.items():
+        check()
         if not isinstance(row, dict) or not _name(row.get("blob"), BLOB):
             raise ValueError("cleanup_pack_index")
         expected = info["packs"].get(pid)
         if expected and row.get("sha256") == expected["sha256"]:
             kept.add(row["blob"])
     for pid in selected:
+        check()
         row = records[pid]
         base = PACKS / "packs" / row["blob"]
         meta = info["packs"][pid]
@@ -140,16 +160,20 @@ def _pack_state(root, *, verify_files=False):
                 or "files" in meta and len(row["paths"]) != meta["files"]):
             raise ValueError("cleanup_pack_incomplete")
         if verify_files:
-            # Download already hashes approved files. Before irreversible deletion,
-            # recheck each path and size, including missing-after-room state.
+            # 进房后也可能损坏。真正删旧数据前按块校验内容，读失败或让路均不得放行。
             for asset, proof in row["paths"].items():
+                check()
                 if (not isinstance(proof, list) or len(proof) != 2 or type(proof[0]) is not int
                         or proof[0] < 0 or not _name(proof[1], HEX)):
                     raise ValueError("cleanup_pack_index")
                 parts = pack_download._parts(asset)
-                entry = _under(root, base.joinpath(*parts)).lstat()
+                path = _under(root, base.joinpath(*parts))
+                entry = path.lstat()
                 if not stat.S_ISREG(entry.st_mode) or entry.st_size != proof[0]:
                     raise ValueError("cleanup_pack_incomplete")
+                with path.open("rb") as stream:
+                    if pack_download._hash(stream, check) != tuple(proof):
+                        raise ValueError("cleanup_pack_incomplete")
     # Bind to the committed manifest plus selected on-disk blobs, not a task state.
     pin = [(k, records[k]["blob"], records[k]["sha256"]) for k in sorted(selected)]
     digest = sha256(json.dumps([info.get("build"), pin], separators=(",", ":")).encode("ascii")).hexdigest()
@@ -197,8 +221,8 @@ def _ready(root, account, user_uuid):
 class _Tally:
     """按类别累计字节；dry=True 时只统计，_target 不删任何东西。"""
 
-    def __init__(self, dry=False):
-        self.dry, self.counts = dry, {}
+    def __init__(self, dry=False, check=_noop):
+        self.dry, self.counts, self.check = dry, {}, check
 
     def __call__(self, category, size):
         if type(size) is int and size > 0:
@@ -230,19 +254,28 @@ def status(data):
     return {"freedBytes": 0}
 
 
-def _names(root, relative):
+def _names(root, relative, check=_noop):
+    # Path.iterdir 在部分 Python 版本会先列完整个目录。
     try:
-        return tuple(p.name for p in _under(root, relative).iterdir())
+        names = []
+        with os.scandir(_under(root, relative)) as entries:
+            for entry in entries:
+                check()
+                names.append(entry.name)
+        return tuple(names)
     except (OSError, ValueError):
         return ()
 
 
 def _target(root, relative, category, add, busy, *, accept=None, last=None, hardlinks=False):
     """Snapshot only this candidate; reject any unknown, linked, or replaced child."""
-    snapshots, dirs = [], []
+    check = getattr(add, "check", _noop)
+    entrypoints, first, snapshots, tail, dirs = [], [], [], [], []
+    check()
     try:
         p = _under(root, relative, hardlinks)
         def scan(path):
+            check()
             i = path.lstat()
             _guard(i, hardlinks)
             child = path.relative_to(p).as_posix()
@@ -250,24 +283,50 @@ def _target(root, relative, category, add, busy, *, accept=None, last=None, hard
                 if accept is not None and child != "." and not accept(child, True):
                     raise ValueError("cleanup_unknown")
                 dirs.append(path)
-                for entry in path.iterdir():
-                    scan(entry)
+                with os.scandir(path) as entries:
+                    for entry in entries:
+                        scan(path / entry.name)
             else:
                 if accept is not None and not accept(child, False):
                     raise ValueError("cleanup_unknown")
-                snapshots.append((path, i))
+                # 旧地形/场景的就绪入口必须先失效，不能留着指向半删的文件。
+                if path.name == last:
+                    tail.append((path, i))
+                elif path.parent == p and path.name.casefold() in ("multimap-catalog.json", "index.json"):
+                    entrypoints.append((path, i))
+                elif path.name.casefold() in ("manifest.json", "record.json"):
+                    first.append((path, i))
+                else:
+                    snapshots.append((path, i))
         scan(p)
     except FileNotFoundError:
-        return True
+        return not dirs  # 子项在扫描中消失不代表整个目录已清完。
     except (OSError, ValueError):
         return False
     if getattr(add, "dry", False):
-        for path, before in snapshots:
+        for path, before in chain(entrypoints, first, snapshots, tail):
+            check()
             # 同一份文件有多个硬链接时只算一次，别把能腾出的空间报大了。
             add(category, before.st_size // max(1, before.st_nlink))
         return True
-    snapshots.sort(key=lambda entry: entry[0].name == last)
-    for path, before in snapshots:
+    if last == "record.json" and tail:
+        # 全目录准入后才撤下旧录图入口。保留原绑定用于下次复核；中断后
+        # register_pending 也不会把缺了 actor/scene 的录图重新登记。
+        path, before = tail[0]
+        marker = path.with_name(_RETIRING)
+        if busy() or marker.exists():
+            return False
+        try:
+            source = _under(root, Path(relative) / last)
+            current = source.lstat()
+            if (not os.path.samestat(current, before) or current.st_size != before.st_size
+                    or current.st_mtime_ns != before.st_mtime_ns or busy()):
+                return False
+            source.rename(marker)
+            tail = [(marker, before)]
+        except (OSError, ValueError):
+            return False
+    for path, before in chain(entrypoints, first, snapshots, tail):
         if busy():
             return False
         try:
@@ -277,6 +336,8 @@ def _target(root, relative, category, add, busy, *, accept=None, last=None, hard
             _guard(after, hardlinks)
             fields = ("st_dev", "st_ino", "st_mtime_ns", "st_size")
             if any(getattr(before, k) != getattr(after, k) for k in fields):
+                return False
+            if busy():
                 return False
             path.unlink()
             add(category, before.st_size)
@@ -340,7 +401,8 @@ def _expired(root, path, now, *, max_size=None):
 
 def _retire_account(root, account, user_uuid, add, busy):
     parent = RETIRED / account
-    for child in _names(root, parent):
+    for child in _names(root, parent, add.check):
+        add.check()
         if not _name(child, TX):
             continue
         rel = parent / child
@@ -353,14 +415,16 @@ def _retire_account(root, account, user_uuid, add, busy):
                 continue
             done = True
             for name in records:
+                add.check()
                 record = CAPTURES / name
                 if not _under(root, record).exists():
                     continue
                 try:
-                    meta = _doc(root, record / "record.json")
+                    metadata = "record.json" if _under(root, record / "record.json").exists() else _RETIRING
+                    meta = _doc(root, record / metadata)
                 except FileNotFoundError:
                     # Only a directory we finished emptying may lose the metadata.
-                    if not _names(root, record):
+                    if not _names(root, record, add.check):
                         done = _target(root, record, "recordings", add, busy, accept=_record_file) and done
                     else:
                         done = False
@@ -369,54 +433,85 @@ def _retire_account(root, account, user_uuid, add, busy):
                         or meta.get("source_kind") == "android-default-identity"):
                     done = False
                     continue
-                done = _target(root, record, "recordings", add, busy, accept=_record_file, last="record.json") and done
+                def allowed(child, directory):
+                    if child == _RETIRING:
+                        return metadata == _RETIRING and not directory
+                    return _record_file(child, directory) and (child != "record.json" or child == metadata)
+                done = _target(root, record, "recordings", add, busy, accept=allowed, last=metadata) and done
             done = _target(root, rel / "catalog", "old_catalogs", add, busy, accept=_catalog_file) and done
             done = _target(root, rel / "starter-record", "old_catalogs", add, busy, accept=_record_file) and done
             if getattr(add, "dry", False):
                 if done:
                     add("old_catalogs", _under(root, rel / "receipt.json").lstat().st_size)
-            elif done and _names(root, rel) == ("receipt.json",):
+            elif done and _names(root, rel, add.check) == ("receipt.json",):
                 _target(root, rel, "old_catalogs", add, busy, accept=lambda n, d: not d and n == "receipt.json")
         except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError):
             continue
 
 
-def _shared(root, current_game, kept_blobs, now, add, busy):
-    def remove(path, category, check=None):
-        return _target(root, path, category, add, busy, accept=check)
-
-    # The current generated terrain can be retired too: every account has now used
-    # the pack-pinned data. The names, icons, catalog/props readers' data stay put.
+def _shared_targets(root, current_game, kept_blobs, now, check):
+    # 锁外预判和锁内清理共用候选清单；预判只看入口，不递归、不校验包内文件。
     known_file = lambda n, d: n == "." and not d
-    scoped = [RELEASE / "assets", RELEASE / "terrain"]
-    remove(RELEASE / "multimap-catalog.json", "old_terrain", known_file)
-    for version in _names(root, Path("game")):
+    yield RELEASE / "multimap-catalog.json", "old_terrain", known_file
+    yield RELEASE / "assets", "old_terrain", _terrain
+    yield RELEASE / "terrain", "old_terrain", _terrain
+    versions = []
+    for version in _names(root, Path("game"), check):
+        check()
         if not _name(version, VERSION):
             continue
         folder = Path("game") / version
-        scoped.append(folder / "terrain")
+        versions.append(folder)
+        yield folder / "terrain", "old_terrain", _terrain
         if version != current_game:
-            scoped.append(folder / "catalog-inputs")
-    for target in scoped:
-        # 同一份地形会在两个版本目录间硬链接；删掉一个名字不影响另一个。
-        _target(root, target, "old_terrain", add, busy, accept=_terrain, hardlinks=True)
-    for base in (Path("game/apk"), *(Path("game") / name / "apk" for name in _names(root, Path("game"))
-                                      if _name(name, VERSION))):
-        for name in _names(root, base):
+            yield folder / "catalog-inputs", "old_terrain", _terrain
+    for folder in [Path("game"), *versions]:
+        check()
+        base = folder / "apk"
+        for name in _names(root, base, check):
+            check()
             if _name(name, APK):
-                remove(base / name, "apk", known_file)
-    remove(Path("runtime/native/libBootloader.so"), "native", known_file)
-    for name in _names(root, Path("hop-proofs")):
+                yield base / name, "apk", known_file
+    yield Path("runtime/native/libBootloader.so"), "native", known_file
+    for name in _names(root, Path("hop-proofs"), check):
+        check()
         if _name(name, HOP):
-            remove(Path("hop-proofs") / name, "old_terrain", known_file)
-    for name in _names(root, PACKS / "packs"):
+            yield Path("hop-proofs") / name, "old_terrain", known_file
+    for name in _names(root, PACKS / "packs", check):
+        check()
         if _name(name, BLOB) and name not in kept_blobs:
-            remove(PACKS / "packs" / name, "obsolete_packs", _pack_child)
+            yield PACKS / "packs" / name, "obsolete_packs", _pack_child
     for parent, rule in ((PACKS / "partial", PART), (PACKS, STAGE)):
-        for name in _names(root, parent):
+        for name in _names(root, parent, check):
+            check()
             p = parent / name
             if _name(name, rule) and _expired(root, p, now):
-                remove(p, "expired_downloads", known_file if (rule is PART or name.startswith("tmp-")) else _pack_child)
+                yield p, "expired_downloads", known_file if rule is PART or name.startswith("tmp-") else _pack_child
+    parent = Path("logs")
+    for name in _names(root, parent, check):
+        check()
+        p = parent / name
+        if (name in KNOWN_LOGS or _name(name, TASK_LOG) or _name(name, SUMMARY_LOG)) and _expired(
+                root, p, now, max_size=MAX_LOG_BYTES):
+            yield p, "expired_logs", known_file
+    for parent, category, rule in ((Path("captures"), "expired_captures", CAPTURE_LOG),
+                                    (LEASE_ARTIFACTS, "expired_logs", None)):
+        for name in _names(root, parent, check):
+            check()
+            p = parent / name
+            if (name == "candidate-runner.out" if rule is None else _name(name, rule)) and _expired(
+                    root, p, now, max_size=MAX_LOG_BYTES):
+                yield p, category, known_file
+
+
+def _shared(root, current_game, kept_blobs, now, add, busy):
+    for path, category, accept in _shared_targets(root, current_game, kept_blobs, now, add.check):
+        if busy():
+            return
+        # 同一份地形会在两个版本目录间硬链接；删掉一个名字不影响另一个。
+        done = _target(root, path, category, add, busy, accept=accept, hardlinks=accept is _terrain)
+        if not done and path == RELEASE / "multimap-catalog.json":
+            return  # 旧目录的入口仍在，保留它引用的资源。
     _purge_trash(root, add, busy)
 
 
@@ -426,72 +521,120 @@ def _purge_trash(root, add, busy):
     from data_cleanup import CleanupService
     if not _under(root, Path("trash/.xg-cleanup-index.json")).is_file() or busy():
         return
-    service = CleanupService(root, is_online=busy, is_busy=busy)
+    service = CleanupService(root, is_online=busy, is_busy=busy, checkpoint=busy)
     preview = service.purge_preview()
+    add.check()
     if preview.get("ok") and getattr(add, "dry", False):
         add("old_trash", preview.get("total_bytes", 0))
     elif preview.get("ok") and not busy():
         purged = service.purge(preview["plan_id"], confirm=True)
         if purged.get("ok"):
             add("old_trash", preview.get("total_bytes", 0))
+        elif purged.get("removed_bytes"):
+            add("old_trash", purged["removed_bytes"])
+        add.check()
 
 
-def _expire_logs(root, now, add, busy):
-    parent = Path("logs")
-    for name in _names(root, parent):
-        p = parent / name
-        if (name in KNOWN_LOGS or _name(name, TASK_LOG) or _name(name, SUMMARY_LOG)) and _expired(
-                root, p, now, max_size=MAX_LOG_BYTES):
-            _target(root, p, "expired_logs", add, busy, accept=lambda n, d: n == "." and not d)
-    for parent, category, rule in ((Path("captures"), "expired_captures", CAPTURE_LOG),
-                                    (LEASE_ARTIFACTS, "expired_logs", None)):
-        for name in _names(root, parent):
-            p = parent / name
-            if (name == "candidate-runner.out" if rule is None else _name(name, rule)) and _expired(
-                    root, p, now, max_size=MAX_LOG_BYTES):
-                _target(root, p, category, add, busy, accept=lambda n, d: n == "." and not d)
+def _eligible(accounts):
+    return (0 < len(accounts) <= 500 and
+            all(_name(a, ACCOUNT) and isinstance(u, str) and USER_UUID.fullmatch(u) for a, u in accounts) and
+            len({a.casefold() for a, _ in accounts}) == len(accounts))
 
 
-def sweep(data, accounts, *, current_game, busy, now=time.time, throttle=True, manual=False, dry=False):
+def _has_work(root, accounts, ready, current_game, kept, clock, check):
+    for account, _ in ready:
+        check()
+        for tx in _names(root, RETIRED / account, check):
+            check()
+            try:
+                if _name(tx, TX) and _under(root, RETIRED / account / tx / "receipt.json").is_file():
+                    return True
+            except (OSError, ValueError):
+                continue
+    if len(ready) < len(accounts):
+        return False
+    for path, _, accept in _shared_targets(root, current_game, kept, clock, check):
+        check()
+        try:
+            if _under(root, path, hardlinks=accept is _terrain).exists():
+                return True
+        except (OSError, ValueError):
+            continue  # 与 _target 一样逐项保留不可确认的链接，不拦住其他候选。
+    index = Path("trash/.xg-cleanup-index.json")
+    return _under(root, index).is_file() and bool(_doc(root, index, 32 * 1024**2).get("batches"))
+
+
+def _throttled(slot, clock):
+    return 0 <= clock - _LAST.get(slot, float("-inf")) < _SWEEP_INTERVAL
+
+
+def automatic_due(data, snapshot, *, current_game, busy, now=time.time):
+    """只读预检，不给删除授权。无候选时连操作锁、进程枚举和逐文件校验都跳过。"""
+    slot, clock = os.path.abspath(data), now()
+    if _throttled(slot, clock):
+        return False
+    _LAST[slot] = clock
+    try:
+        if (not _name(current_game, VERSION) or not _under(data, PACKS / "index.json").is_file()
+                or _under(data, MIGRATION / "pending.json").exists()):
+            return False
+        accounts = tuple(snapshot() or ())
+        if not _eligible(accounts) or not _under(data, USAGE).is_dir():
+            return False
+        packs, kept = _pack_state(data)
+        ready = [(a, u) for a, u in accounts if _ready(data, a, u)]
+        if (not any(_used(data, a, u, packs) for a, u in ready)
+                or not _has_work(data, accounts, ready, current_game, kept, clock, _noop) or busy()):
+            return False
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+        return False
+    # 预检成功不消费本轮；被前台抢先时下次空闲再试。
+    _LAST.pop(slot, None)
+    return True
+
+
+def sweep(data, accounts, *, current_game, busy, now=time.time, throttle=True, manual=False, dry=False,
+          interrupted=None):
     """Offline only; any unknown or protected path is retained. Call under API lock.
 
     自动清理：至少一个号用当前这批新数据真正进过房（证明本机能用），此后凡是新数据校验通过的号
     都清旧录图；全部号都校验通过才清共用的旧地形/安装包，不必等每个号都上线。
     manual=True：哥哥或用户在界面上确认过，不再要求进过房；dry=True 只统计不删除。
     """
+    slot, clock = os.path.abspath(data), now()
+    if not manual and throttle and _throttled(slot, clock):
+        return status(data)
+    if not manual:
+        _LAST[slot] = clock
+    deadline = time.monotonic() + (_MANUAL_LIMIT if manual else _AUTO_LIMIT)
     next_check = 0.0
-    busy_result = True
+    busy_result = False
+
+    def check():
+        # 让路不能复用 250ms 的进程检查缓存，也不能只跳出最内层循环。
+        if (interrupted and interrupted()) or time.monotonic() >= deadline:
+            raise _Paused
 
     def blocked(*, force=False):
         # Process enumeration is costly. API LOCK plus the pack writer lock
         # serialize UI work; also periodically recheck foreign/local processes.
         nonlocal next_check, busy_result
-        observed = time.monotonic()
-        if force or observed >= next_check or busy_result:
+        check()
+        if not busy_result and (force or time.monotonic() >= next_check):
             try:
                 busy_result = bool(busy())
             except Exception:
                 busy_result = True
-            next_check = observed + 0.25
+            next_check = time.monotonic() + 0.25
+            check()
         return busy_result
 
-    if blocked(force=True) or not _name(current_game, VERSION):
-        return status(data)
-    slot = str(Path(os.path.abspath(data)))
-    clock = now()
-    if throttle and not manual and clock - _LAST.get(slot, float("-inf")) < _SWEEP_INTERVAL:
-        return status(data)
-    if not manual:
-        _LAST[slot] = clock
-    add = _Tally(dry)
+    add = _Tally(dry, check)
     counts = add.counts
     reason = "cleanup_not_ready"
     try:
         accounts = tuple(accounts)
-        if (not accounts or len(accounts) > 500 or
-                any(not _name(a, ACCOUNT) or not isinstance(u, str) or not USER_UUID.fullmatch(u)
-                    for a, u in accounts) or
-                len({a.casefold() for a, _ in accounts}) != len(accounts)):
+        if not _name(current_game, VERSION) or not _eligible(accounts) or blocked(force=True):
             return status(data)
         from xg_gamedata import pack_download
         # Downloader operations may originate outside the API's general lock.
@@ -499,22 +642,33 @@ def sweep(data, accounts, *, current_game, busy, now=time.time, throttle=True, m
         if not pack_root.is_dir() or _under(data, MIGRATION / "pending.json").exists():
             return status(data)
         with pack_download._writer(pack_root):
-            packs, kept_blobs = _pack_state(data)
-            ready = [(a, u) for a, u in accounts if _ready(data, a, u)]
-            proven = manual or any(_used(data, a, u, packs) for a, u in ready)
-            used = ready if proven else []
+            packs, kept_blobs = _pack_state(data, check=check)
+            ready, proven = [], manual
+            for a, u in accounts:
+                check()
+                if _ready(data, a, u):
+                    ready.append((a, u))
+                    proven = proven or _used(data, a, u, packs)
             if manual and len(ready) != len(accounts):
                 return {"ok": False, "code": reason}
-            if not used or blocked() or _pack_state(data, verify_files=True) != (packs, kept_blobs):
+            if not proven or blocked():
                 return status(data)
-            for a, u in used:
+            if not manual and not _has_work(data, accounts, ready, current_game, kept_blobs, clock, check):
+                return status(data)
+            if (_pack_state(data, verify_files=True, check=check) != (packs, kept_blobs)
+                    or blocked(force=True) or _under(data, MIGRATION / "pending.json").exists()):
+                return status(data)
+            for a, u in ready:
                 if blocked():
                     break
                 _retire_account(data, a, u, add, blocked)
-            if len(used) == len(accounts) and not blocked():
+            if len(ready) == len(accounts) and not blocked():
                 _shared(data, current_game, kept_blobs, clock, add, blocked)
-                _expire_logs(data, clock, add, blocked)
             reason = "" if not blocked() else "cleanup_busy"
+    except _Paused:
+        reason = "cleanup_timeout" if manual else "cleanup_busy"
+        if not manual:
+            _LAST.pop(slot, None)  # 已删字节仍记账；下次从头核实，不信任中断前的快照。
     except (OSError, ValueError, TypeError, KeyError, RuntimeError):
         pass
     if dry:
@@ -534,6 +688,7 @@ def sweep(data, accounts, *, current_game, busy, now=time.time, throttle=True, m
 
 
 _MANUAL = {"cleanup_not_ready": "还有游戏号没准备好最新的开局数据。请先完成上面的“开局数据与地形”，再清理。",
+           "cleanup_timeout": "本次处理时间较长，已暂停。请重新预览，再继续清理剩余旧数据。",
            "cleanup_busy": "小光在线或正在处理数据，这次没有清完。请让小光下线后再试。"}
 _LABELS = (("old_terrain", "旧版本地形"), ("apk", "旧安装包"), ("recordings", "旧版本机数据"), ("old_catalogs", "旧地图目录"),
            ("obsolete_packs", "过期下载包"), ("old_trash", "旧回收区"), ("expired_downloads", "下载残留"),

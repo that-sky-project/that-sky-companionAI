@@ -36,7 +36,7 @@ class MemoryPath:
 
 
 def load_subset(doc=None):
-    fn_names = {'_chat_move_intent', '_pose_state', '_pose_sitting', '_pose_action_note', 'situation'}
+    fn_names = {'_chat_move_intent', '_pose_state', '_pose_sitting', '_pose_action_note', 'situation', 'trigger_note'}
     constant_names = {'MOVES', 'CHAT_MOVE_GUIDANCE', 'EMOTE_TAG', 'STANCE_TAG'}
     nodes = []
     for node in TREE.body:
@@ -83,6 +83,7 @@ def load_subset(doc=None):
                                       sleep=lambda _: None, strftime=time.strftime, gmtime=time.gmtime),
         'threading': types.SimpleNamespace(Thread=Thread), 'EMOTE_COOLDOWN': 6.0,
         'log': lambda *a, **kw: logs.append((a, kw)), 'logs': logs, 'threads': threads,
+        'trigger_setting': lambda: ('prefix', '/'),
     }
     exec(compile(ast.fix_missing_locations(ast.Module(body=nodes, type_ignores=[])), str(SOURCE), 'exec'), env)
     return env

@@ -221,7 +221,7 @@ class _DiskPath(type(Path())):
 
 
 class CleanupService:
-    def __init__(self, data_root, *, is_online, is_busy, clock=time.time, preview_ttl=120, progress=None):
+    def __init__(self, data_root, *, is_online, is_busy, clock=time.time, preview_ttl=120, progress=None, checkpoint=None):
         if os.name=='nt':
             # 允许普通扩展盘符/UNC，不允许设备命名空间绕过 data 根的目录检查。
             value=os.fspath(data_root).replace('/', '\\')
@@ -241,6 +241,7 @@ class CleanupService:
         self.is_online,self.is_busy=is_online,is_busy
         self._plans={}
         self.progress=progress
+        self.checkpoint=checkpoint
         self._lock=threading.RLock()
         self._check_path(root)
         if not root.is_dir():
@@ -456,6 +457,16 @@ class CleanupService:
                     found.append(('catalog',RELEASE+'/asset-catalog-acct/'+path.name))
         return [(category,rel) for category,rel in found if self._path(rel).exists()]
 
+    def _checkpoint(self):
+        if self.checkpoint and self.checkpoint():
+            _reject('cleanup_busy','清理暂停，可重新预览后继续')
+
+    def _entries(self,path):
+        with os.scandir(path) as entries:
+            for entry in entries:
+                self._checkpoint()
+                yield path/entry.name
+
     def _tree(self,rel,*,sensitivity=True,policy_rel=None,partial=False):
         base=self._path(rel);rows=[];files=0;size=0
         self._emit('inventory','正在按目录元数据扫描')
@@ -464,6 +475,7 @@ class CleanupService:
         hop=HOP_NAME.fullmatch(logical_parts[-1]) if len(logical_parts)==2 and logical_parts[0]=='hop-proofs' else None
         def visit(path):
             nonlocal files,size
+            self._checkpoint()
             info=path.lstat();self._check_entry(info)
             local=path.relative_to(base).as_posix()
             if not self._safe_relative(local,dot=True):_reject('unsafe_path')
@@ -476,7 +488,7 @@ class CleanupService:
             if hop and not stat.S_ISREG(info.st_mode):_reject('unknown_generated_file','跳跃证明必须为普通文件',rel)
             if stat.S_ISDIR(info.st_mode):
                 rows.append([local,'dir',0,info.st_mtime_ns])
-                for child in sorted(path.iterdir(),key=lambda p:p.name):visit(child)
+                for child in sorted(self._entries(path),key=lambda p:p.name):visit(child)
             elif stat.S_ISREG(info.st_mode):
                 suffix=path.suffix.lower()
                 if suffix=='.pending':suffix=Path(path.stem).suffix.lower()
@@ -675,6 +687,7 @@ class CleanupService:
         return doc
 
     def _batch(self,batchid):
+        self._checkpoint()
         if not isinstance(batchid,str) or not BATCH.fullmatch(batchid):_reject('untrusted_trash')
         path=self._path('trash/'+batchid+'/'+MANIFEST)
         if not path.exists() and self._index().get('retiring')==batchid:
@@ -704,6 +717,7 @@ class CleanupService:
                 rows=item.get('fingerprint');seen=set()
                 if not isinstance(rows,list) or not rows:_reject('untrusted_trash')
                 for row in rows:
+                    self._checkpoint()
                     if (not isinstance(row,list) or len(row) not in (4,5) or not self._safe_relative(row[0],dot=True)
                         or row[0].casefold() in seen or row[1] not in ('dir','file')
                         or type(row[2]) is not int or row[2]<0 or type(row[3]) is not int):_reject('untrusted_trash')
@@ -714,6 +728,7 @@ class CleanupService:
                         (row[4] is None and doc.get('fingerprint_version')==2 and row[2]>SCAN_LIMIT)):_reject('untrusted_trash')
                 by_name={r[0]:r for r in rows}
                 for row in rows[1:]:
+                    self._checkpoint()
                     parent=PurePosixPath(row[0]).parent.as_posix()
                     if parent not in by_name or by_name[parent][1]!='dir':_reject('untrusted_trash')
                 if rows[0][0]!='.' or item['files']!=sum(r[1]=='file' for r in rows) or item['bytes']!=sum(r[2] for r in rows):_reject('untrusted_trash')
@@ -893,6 +908,7 @@ class CleanupService:
             if not self._matches(current,item['fingerprint'],subset=doc['status']=='purging' or 'transfer' in item):
                 _reject('trash_changed','回收内容发生变化，拒绝恢复/删除')
             for row in current:
+                self._checkpoint()
                 member=PurePosixPath(item['path'])/(row[0] if row[0]!='.' else '')
                 allowed.add(member.as_posix())
                 allowed.update(p.as_posix() for p in member.parents if str(p)!='.')
@@ -914,7 +930,7 @@ class CleanupService:
         pending=[folder] if folder.exists() else []
         while pending:
             directory=pending.pop();self._check_path(directory)
-            for path in directory.iterdir():
+            for path in self._entries(directory):
                 info=path.lstat();self._check_entry(info)
                 rel=path.relative_to(folder).as_posix();is_dir=stat.S_ISDIR(info.st_mode)
                 if rel not in allowed:
@@ -1015,7 +1031,9 @@ class CleanupService:
         return self._guard(run)
 
     def purge(self,plan_id,confirm=False):
+        bytes_done=0
         def run():
+            nonlocal bytes_done
             plan=self._take(plan_id,'purge',confirm)
             with self._process_lock():
                 self._state();index=self._index()
@@ -1032,6 +1050,7 @@ class CleanupService:
                         # 绝不重新遍历并删除目录中的全部项目；预览后新增文件属于用户。
                         rows=plan['signatures'][batchid]
                         for rel,kind,size,mtime in sorted(rows,key=lambda row:row[0].count('/'),reverse=True):
+                            self._checkpoint()  # 已持久化 purging，重入时仅允许原指纹子集
                             if rel==MANIFEST:continue
                             path=self._path('trash/'+batchid+'/'+rel)
                             info=path.lstat();self._check_entry(info)
@@ -1041,7 +1060,7 @@ class CleanupService:
                                 if files_done%128==0:self._emit('purge','正在删除已确认回收内容',files_done,None,bytes_done,None)
                             else:_reject('trash_changed','待清空项目已变化，保留现场')
                         manifest=folder/MANIFEST;self._check_path(manifest)
-                        if folder.exists() and any(c.name!=MANIFEST for c in folder.iterdir()):_reject('untrusted_trash')
+                        if folder.exists() and any(c.name!=MANIFEST for c in self._entries(folder)):_reject('untrusted_trash')
                         if index.get('retiring')!=batchid:
                             index['retiring']=batchid;self._write_doc(self._path('trash/'+INDEX),index)
                         if manifest.exists():manifest.unlink()
@@ -1053,4 +1072,7 @@ class CleanupService:
                                 'batch_id':batchid,'purged':removed}
                 self._plans.pop(plan_id,None)
                 return {'ok':True,'error_code':None,'purged':removed}
-        return self._guard(run)
+        result=self._guard(run)
+        if self.checkpoint and not result.get('ok') and bytes_done:
+            result['removed_bytes']=bytes_done
+        return result

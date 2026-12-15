@@ -349,6 +349,7 @@
       text("persona-msg", `已切换到「${p.name}」，下一句话就生效`);
     } catch (e) { text("persona-msg", e.message); }
     refreshPersonas();
+  }
 
   // ---------------- 聊天触发词（control/chat_trigger.json） ----------------
   async function loadTrigger() {
@@ -369,7 +370,6 @@
   }
   if ($("b-trig-save")) $("b-trig-save").addEventListener("click", saveTrigger);
   loadTrigger();
-  }
 
   async function savePersona(asNew) {
     const name = $("persona-name").value.trim(), prompt = $("persona-prompt").value.trim();

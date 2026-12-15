@@ -32,6 +32,9 @@ PINS = PRIVATE / "catalog_account_pins.json"
 CAPTURES = PRIVATE / "current_profiles"
 DICTIONARY = Path("runtime/protocol_results/handshake/resources/CompressDictionary.zst")
 GAME = Path("game/0.16.8-421629")
+_NAMES = tuple(GAME / "names" / name for name in (
+    "catalog.json", "destination-records-v25.json", "emotes.json",
+    "gift_names.json", "outfit_names_zh.json", "scene_names.json"))
 _PLAN = "f39288cea9fab68963955243f21d6248cbcaced29a40dfc4c8a7ce59d33800a7"
 _RECORD = "39888fa13743b61ebfdfa105b0d490681a9bddccdcdc20e597355e02d932c8b1"
 _ACTOR = "36d5d81af1d157a24bd50e24e5289e10a91f5380191d6b62576f98875f212944"
@@ -232,13 +235,41 @@ def _pack_tree(path, destination):
     shutil.copytree(checked, long_path(destination, force=True), copy_function=copy)
 
 
-def _copy_shared(root, packs, template):
-    paths = [(template, DICTIONARY)]
+def _pack_file(log_root, source, relative):
+    """Only pass fixed pack-relative constants here, never account paths or exception text."""
+    path = _scope(source / relative, source)
+    if not path.is_file():
+        try:
+            # Keep just the latest missing file, even if the failed stage is discarded.
+            line = b"bootstrap_file_missing " + relative.as_posix().encode("ascii")[:224] + b"\n"
+            _write(_scope(log_root / "logs/starter-missing.log", log_root), line)
+        except (OSError, ValueError, RuntimeError):
+            pass  # Logging must not mask the installation error.
+        raise BootstrapError("bootstrap_file_missing")
+    return path
+
+
+def _copy_shared(root, packs, template, *, log_root=None, changed=None):
+    log_root = log_root or root
     name_root = Path(packs.get("data-names", template)).resolve(strict=True)
-    names = GAME / "names"
-    for filename in ("catalog.json", "destination-records-v25.json", "emotes.json",
-                     "gift_names.json", "outfit_names_zh.json", "scene_names.json"):
-        paths.append((name_root, names / filename))
+    sources = []
+    for rel in _NAMES:
+        # Deduplicated bundles omit individual tables, not the whole names pack.
+        source = name_root if _scope(name_root / rel, name_root).exists() else template
+        sources.append((_pack_file(log_root, source, rel), rel))
+    _copy_support(root, packs, template, log_root)
+    for source, rel in sources:
+        raw = _read(source, 32 * 1024 * 1024)
+        target = _scope(root / rel, root)
+        old = _read(target, 32 * 1024 * 1024) if target.exists() else None
+        if old != raw:
+            _write(target, raw, exclusive=old is None)
+            if changed is not None:
+                changed.append((target, old))
+
+
+def _copy_support(root, packs, template, log_root):
+    paths = [(template, DICTIONARY)]
     for pack_id, files in (
         ("data-scene-blobs", (PRIVATE / "scene_blobs/2394719185.bin",)),
         ("data-textrules", tuple(Path("ref/textrules") / name for name in
@@ -250,7 +281,7 @@ def _copy_shared(root, packs, template):
     for source, relative in paths:
         target = _scope(root / relative, root)
         if not target.exists():
-            raw = _read(_scope(source / relative, source), 32 * 1024 * 1024)
+            raw = _read(_pack_file(log_root, source, relative), 32 * 1024 * 1024)
             try:
                 _write(target, raw, exclusive=True)
             except FileExistsError:
@@ -273,7 +304,7 @@ def _profiles_merge(live, base, user_uuid, source):
     return live
 
 
-def ensure(data_dir, account_id, user_uuid, packs):
+def ensure(data_dir, account_id, user_uuid, packs, *, log_root=None):
     """Instantiate from read-only verified pack paths; never initiate a download."""
     from . import upgrade0169
     root, folder, record, binding = _paths(data_dir, account_id, user_uuid)
@@ -283,13 +314,18 @@ def ensure(data_dir, account_id, user_uuid, packs):
             return {"ok": True, "state": state}
         _need(bool(packs.get(PACKAGE)), "bootstrap_package_missing")
         template = Path(packs[PACKAGE]).resolve(strict=True)
-        metadata = _load(_scope(template / "bootstrap/package.json", template))
+        log_root = log_root or root
+
+        def required(relative):
+            return _pack_file(log_root, template, relative)
+
+        metadata = _load(required(Path("bootstrap/package.json")))
         _need(metadata.get("schema") == 1 and metadata.get("package_id") == PACKAGE
               and metadata.get("apk_build") == 421629 and metadata.get("source_kind") == KIND
               and metadata.get("contains_real_account_info") is False
               and metadata.get("contains_capture_evidence") is False,
               "bootstrap_package_unreviewed")
-        _need(_sha(_canon(_load(_scope(template / "bootstrap/rebind.json", template)))) == _PLAN,
+        _need(_sha(_canon(_load(required(Path("bootstrap/rebind.json"))))) == _PLAN,
               "bootstrap_plan_unreviewed")
         _need(template != root and not root.is_relative_to(template), "bootstrap_template_scope")
         folder.parent.mkdir(parents=True, exist_ok=True)
@@ -298,7 +334,12 @@ def ensure(data_dir, account_id, user_uuid, packs):
         stage_reg = folder.with_name(staging.name + ".json")
         changed = []; published = []
         try:
-            _pack_tree(_scope(template / BASE / "__XG_ACCOUNT_ID__", template), staging)
+            catalog = BASE / "__XG_ACCOUNT_ID__"
+            for name in ("manifest.json", "source-metadata.json"):
+                required(catalog / name)
+            for name in ("record.json", *_SOURCE_HASHES):
+                required(CAPTURES / _DIR / name)
+            _pack_tree(_scope(template / catalog, template), staging)
             _pack_tree(_scope(template / CAPTURES / _DIR, template), staged_record)
             _need({p.name for p in staged_record.iterdir()} == {"record.json", *_SOURCE_HASHES},
                   "bootstrap_record_files")
@@ -320,7 +361,7 @@ def ensure(data_dir, account_id, user_uuid, packs):
             manifest["source_account_binding_hash"] = binding
             _write(staged_record / "record.json", record_raw)
             _write(manifest_path, _canon(manifest))
-            pin = _load(_scope(template / PINS, template))[_PLACEHOLDER]
+            pin = _load(required(PINS))[_PLACEHOLDER]
             _need(pin == {"entries_sha256": _sha(_canon(manifest["entries"])), "variants": manifest["variants"],
                          "source_actor_sha256": _ACTOR, "source_metadata_sha256": _META}, "bootstrap_pins")
             _write(stage_reg, _canon({binding: pin}))
@@ -333,16 +374,16 @@ def ensure(data_dir, account_id, user_uuid, packs):
                   and len(migrated["entries"]) == 115 and sum(map(len, migrated["variants"].values())) == 3,
                   "bootstrap_upgrade_incomplete")
             pin = _load(stage_reg)[binding]
-            source = _load(_scope(template / SOURCES, template))[_UID]
+            source = _load(required(SOURCES))[_UID]
             _need(source == {"record_dir": _DIR, "netversion_u16": list(_NV)}, "bootstrap_template_source")
             source["record_dir"] = record.name
-            base_config = _load(_scope(template / PROFILES, template))
+            base_config = _load(required(PROFILES))
             live_configs = {rel: _scope(root / rel, root) for rel in (PROFILES, PINS, SOURCES)}
             docs = {rel: _optional(path) for rel, path in live_configs.items()}
             docs[PROFILES] = _profiles_merge(docs[PROFILES], base_config, user_uuid, source)
             docs[PINS][binding] = pin
             docs[SOURCES][user_uuid] = source
-            _copy_shared(root, packs, template)
+            _copy_shared(root, packs, template, log_root=log_root, changed=changed)
             _write(staged_record / RECEIPT, _canon({"schema": 1, "package_id": PACKAGE,
                   "account_id": account_id, "user_uuid": user_uuid, "account_binding": binding,
                   "record_dir": record.name, "record_sha256": _sha(record_raw),
@@ -485,7 +526,10 @@ def _migration_targets(root, journal):
         retire = _scope(root / RETIRED / aid / token, root)
         items.extend(((folder, _scope(retire / "catalog", root), BASE / aid),
                       (record, _scope(retire / "starter-record", root), CAPTURES / ("xg-start-" + binding))))
-    for rel in (PROFILES, SOURCES, PINS):
+    # Older pending journals have only the three registries. New installs also
+    # publish the verified names from stage and roll back any previous tables.
+    names = _NAMES if journal.get("publish_names") is True else ()
+    for rel in (PROFILES, SOURCES, PINS, *names):
         items.append((_scope(root / rel, root), _scope(work / "previous" / rel, root), rel))
     return work, accounts, items
 
@@ -564,7 +608,8 @@ def migrate_all(data_dir, accounts, packs=None, *, prepare=None, can_commit=lamb
     for aid, uid in accounts:
         _identity(aid, uid)
     token = uuid.uuid4().hex
-    journal = {"schema": 1, "transaction": token, "accounts": accounts, "committed": False}
+    journal = {"schema": 1, "transaction": token, "accounts": accounts, "committed": False,
+               "publish_names": True}
     work, accounts, items = _migration_targets(root, journal)
     stage = _scope(work / "stage", root)
     pending = _scope(root / MIGRATION / "pending.json", root)
@@ -582,7 +627,7 @@ def migrate_all(data_dir, accounts, packs=None, *, prepare=None, can_commit=lamb
             index_generation = pack_generation(root)
             _need(prepare is None or bool(index_generation), "bootstrap_pack_index")
             for number, (aid, uid) in enumerate(accounts, 1):
-                typed = ensure(stage, aid, uid, packs)
+                typed = ensure(stage, aid, uid, packs, log_root=root)
                 _need(typed["state"] == "bound", "bootstrap_staging")
                 checked = catalog_state._runtime_check(
                     {"data": str(stage), "account": aid, "uuid": uid, "build": CURRENT_BUILD})
@@ -611,6 +656,9 @@ def migrate_all(data_dir, accounts, packs=None, *, prepare=None, can_commit=lamb
             for live, backup, rel in items:
                 src = _scope(stage / rel, root)
                 if live.exists():
+                    # Never retire an unrelated directory as if it were an old table.
+                    if rel in _NAMES:
+                        _need(live.is_file(), "bootstrap_path")
                     backup.parent.mkdir(parents=True, exist_ok=True)
                     _replace(live, backup)
                 live.parent.mkdir(parents=True, exist_ok=True)
@@ -621,7 +669,7 @@ def migrate_all(data_dir, accounts, packs=None, *, prepare=None, can_commit=lamb
                 if retire.exists() or retired[aid]["record_dirs"]:
                     _write(_scope(retire / "receipt.json", root), _canon(retired[aid]))
             template = Path(packs[PACKAGE]).resolve(strict=True)
-            _copy_shared(root, packs, template)
+            _copy_support(root, packs, template, root)
             journal["committed"] = True
             _write(pending, _canon(journal))
             try:

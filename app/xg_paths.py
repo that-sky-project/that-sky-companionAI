@@ -47,8 +47,14 @@ APP = Path(__file__).resolve().parent          # 程序目录（安装版 app\�
 INSTALL_ROOT = APP.parent                     # 只随本模块物理位置，不随代码/数据环境变化
 ROOT = Path(os.environ.get("SKY_AI_ROOT") or APP.parent)
 def default_desktop_data():
-    base = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA") or Path.home()
-    return Path(base) / "XiaoGuangPrivate" / "data"
+    suffix = Path("XiaoGuangPrivate/data")
+    local = Path(os.environ.get("LOCALAPPDATA") or ".")
+    if local.is_absolute():
+        return local / suffix
+    # 旧宿主在 LOCALAPPDATA 缺失时用主目录，已有数据不能悄悄换到另一个目录。
+    home = Path.home() / suffix
+    roaming = Path(os.environ.get("APPDATA") or ".")
+    return home if home.is_dir() or not roaming.is_absolute() else roaming / suffix
 
 
 DATA = Path(os.environ.get("XG_DATA_DIR") or (default_desktop_data() if os.name == "nt" else ROOT))
@@ -345,7 +351,7 @@ def ensure_dirs() -> None:
     # 空中跟随开关：服务器上是手工放的 {"enabled": true, "follow": true}；
     # 安装版默认没有这个文件，room_pose 就永远不创建 AirMotion（跟随只能走/平移）。
     try:
-        air = CONTROL / "air_follow.json"
+        air = Path(long_path(CONTROL / "air_follow.json"))
         if not air.exists():
             air.write_text('{"enabled": true, "follow": true, "explore": false}', encoding="utf-8")
     except OSError:
@@ -436,6 +442,14 @@ def read_json(path, default=None):
 
 
 def write_json(path, value, private_file: bool = True) -> Path:
+    return _atomic_write(path, lambda f: json.dump(value, f, ensure_ascii=False, sort_keys=True), private_file)
+
+
+def write_text(path, value: str) -> Path:
+    return _atomic_write(path, lambda f: f.write(value), True)
+
+
+def _atomic_write(path, write, private_file: bool) -> Path:
     """同行并发使用独立暂存文件；替换失败保留旧版本，绝不截断原文件。"""
     p = Path(path)
     # 暂存名比最终文件名可能更长；父路径没有达到阈值也必须留足长度。
@@ -446,7 +460,7 @@ def write_json(path, value, private_file: bool = True) -> Path:
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=parent,
                                          prefix=".xg-write-", suffix=".pending", delete=False) as f:
             tmp = f.name
-            json.dump(value, f, ensure_ascii=False, sort_keys=True)
+            write(f)
             f.flush()
             os.fsync(f.fileno())
         if private_file:
@@ -473,7 +487,8 @@ def _replace_retry(src, dst, attempts=12, delay=0.05):
 
 
 def config() -> dict:
-    return read_json(CONFIG_FILE, {}) or {}
+    doc = read_json(CONFIG_FILE, {})
+    return doc if isinstance(doc, dict) else {}
 
 
 def save_config(doc: dict) -> Path:
