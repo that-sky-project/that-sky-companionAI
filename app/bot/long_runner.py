@@ -16,6 +16,7 @@ from pathlib import Path
 
 import xg_paths
 import same_map_move_policy as move_policy
+import map_recovery
 
 
 def _load_map_state_class():
@@ -64,6 +65,9 @@ NO_RETRY = {"unexpected_http_endpoint"}
 
 
 def log(event, **fields):
+    if isinstance(event, str) and (event.startswith("same_map_move_") or event == "move_follow"):
+        fields.pop("ticket", None)
+        fields.pop("uri", None)
     row = {"ts": time.strftime("%Y-%m-%d %H:%M:%S"), "event": event, **fields}
     with LOG.open("a", encoding="utf-8") as f:
         f.write(json.dumps(row, ensure_ascii=False) + "\n")
@@ -131,7 +135,7 @@ _PUMP_EVENT_WHITELIST = frozenset({
     "ticket_join_staged", "ticket_join_connected", "ticket_join_join_sent",
     "ticket_join_enter", "ticket_join_aborted", "ticket_join_failed",
     "ticket_dial_retry", "ticket_sig_fallback", "ticket_fail_reply",
-    "move_committed", "owner_left_room",
+    "move_committed", "owner_left_room", "same_peer_transition",
     "t75_pair_wire", "t75_pair_terminal", "t75_pair_diag_error", "t75_pair_move", "t75_arrival_ticket",
     "t75_r2_fault_site", "t76_solo_move_busy",
 })
@@ -168,7 +172,7 @@ def friend_ticket(acc_id, friend, level=None, wait=FRIEND_WAIT, cancel=None):
                             "platform_filter": m.get("platform_filter", 0), "level": m.get("level"),
                             "players": [p for p in (m.get("players") or []) if isinstance(p, str)][:7]}
         except Exception as exc:
-            last = "error:" + str(exc)[:80]
+            last = type(exc).__name__
         if time.monotonic() >= end or (cancel is not None and cancel.is_set()):
             log("friend_ticket_miss", want=level, last=last)
             return None
@@ -183,8 +187,15 @@ def use_friend_ticket(t, state, cancel=None):
     from qfsky.join0167_profile import uuid_raw
     if (cancel is not None and cancel.is_set()) or not t or not t.get("players"):
         return False
-    conn.TICKET_OVERRIDE["ticket"] = {k: t[k] for k in ("uri", "move_ts", "sig", "platform_filter")}
-    conn.TICKET_OVERRIDE["fields"] = {"others": [uuid_raw(p) for p in t["players"]]}
+    try:
+        ticket = {k: t[k] for k in ("uri", "move_ts", "sig", "platform_filter")}
+        fields = {"others": [uuid_raw(p) for p in t["players"]]}
+    except (KeyError, TypeError, ValueError):
+        log("friend_ticket_invalid")
+        return False
+    if cancel is not None and cancel.is_set():
+        return False
+    conn.TICKET_OVERRIDE.update(ticket=ticket, fields=fields)
     state["friend_try"] = True
     return True
 
@@ -309,7 +320,7 @@ def watch_moves(cancel, seg_cancel, pending, pose_ctl, own_uuid, current_map, tr
                 relation = getattr(pose_ctl, "last_social", None)
                 if (who != owner or not relation or not pose_ctl.linked_with(owner)
                         or t < relation["since"]):
-                    log("level_change_ignored", scene=scene, by=(who or "")[:8], why="不是牵着/背着小光的哥哥")
+                    log("level_change_ignored", scene=scene, why="不是牵着/背着小光的哥哥")
                     continue
                 level = fnv32(scene)
                 if not has_capture(own_uuid, level):
@@ -458,10 +469,10 @@ def try_renew(acc_id, attempts=1, cancel=None):
     for i in range(attempts):
         try:
             tasks._renew_mark(load_account(acc_id), lambda *a: None)
-            log("renewed", account=acc_id, attempt=i + 1)
+            log("renewed", attempt=i + 1)
             return True
         except Exception as exc:
-            log("renew_failed", attempt=i + 1, error=str(exc)[:200])
+            log("renew_failed", attempt=i + 1, error=type(exc).__name__)
             if "禁止登录" in str(exc):               # 号被封：重试没有意义，反复登录只会更糟
                 return False
         if i + 1 < attempts:
@@ -487,10 +498,10 @@ def set_joinable(acc_id, map_id):
                    timeout=8.0, attempts=2)
         data = r.get("data") if isinstance(r.get("data"), dict) else r
         ok = data.get("joinable") is True
-        log("set_joinable", ok=ok, **({} if ok else {"reply": str(r)[:160]}))
+        log("set_joinable", ok=ok)
         return ok
     except Exception as exc:
-        log("set_joinable_failed", error=str(exc)[:200])
+        log("set_joinable_failed", error=type(exc).__name__)
         return False
 
 
@@ -558,7 +569,7 @@ def main():
             import xg_account
             from qfsky.map_long0167 import map_long_engine
             directory = xg_account.state_dir(args.account)
-            map_long_engine.POSE_OVERRIDE["height_source"] = stand_height.Source(directory, args.account, log)
+            map_long_engine.POSE_OVERRIDE["height_source"] = stand_height.Source(directory, args.account, log, full=True)
     if args.control:
         import room_pose
         prepared0 = conn.prepare_current_long(load_account(args.account), version.cn_build(),
@@ -628,7 +639,20 @@ def main():
     map_state = MapSessionState(ROOT / "control")
     pending_relink = {}
     end_at = time.monotonic() + args.hours * 3600
-    retries, segment = 0, 0
+    segment = 0
+    retry = map_recovery.ReconnectBudget(args.max_retries, cancel, log)
+
+    def prepare_scene(target, variant):
+        account = load_account(args.account)
+        if account.get("user_uuid") != own_uuid:
+            raise ValueError("account_changed")
+        prepared = conn.prepare_current_long(account, version.cn_build(), target, variant=variant)
+        return prepared.current_inputs.actor_bytes(), _spawn_reference(prepared)
+
+    def fresh_segment(reason):
+        return retry.fresh(reason, args, pose_ctl, conn.TICKET_OVERRIDE,
+                           rejoin_state, pending_relink, final)
+
     renewed_once = False
     while not cancel.is_set():
         remaining = int(end_at - time.monotonic())
@@ -636,11 +660,18 @@ def main():
             log("finished", reason="planned_end")
             return
         # 每段都重读账号，网页续期后的新会话能直接生效
-        account = load_account(args.account)
-        if cancel.is_set():
-            break
-        prepared = conn.prepare_current_long(account, version.cn_build(), args.map,
-                                             variant=getattr(args, "variant", None))
+        try:
+            account = load_account(args.account)
+            if cancel.is_set():
+                break
+            if account.get("user_uuid") != own_uuid:
+                log("stopped", reason="account_changed")
+                return
+            prepared = conn.prepare_current_long(account, version.cn_build(), args.map,
+                                                 variant=getattr(args, "variant", None))
+        except Exception as exc:
+            log("stopped", reason="segment_prepare_failed", map_id=args.map, error=type(exc).__name__)
+            return
         if cancel.is_set():
             break
         segment += 1
@@ -656,6 +687,9 @@ def main():
                     return
             else:
                 map_state.observe(segment_id, state)
+            if state.get("phase") != latest_state.get("phase"):
+                log("segment_phase", segment=segment_id, map_id=args.map, phase=state.get("phase"))
+            retry.observe(state, segment_id, args.map)
             latest_state.update(state)
             now = time.monotonic()
             if now - emit_at[0] >= 30:
@@ -708,8 +742,12 @@ def main():
         same_peer_publish = None
         if os.environ.get('SKY_ESCORT_SAME_PEER_V31') == '1':
             same_peer_moves = queue.Queue(maxsize=1)
-            def same_peer_publish(move, escort, segment_id=segment, scene_state=scene_publish):
-                if not escort.same_peer_move_current(move):return
+            def same_peer_publish(move, escort, segment_id=segment, scene_state=scene_publish,
+                                  seg_cancel=seg_cancel, same_peer_moves=same_peer_moves,
+                                  segment_rejoin_state=segment_rejoin_state):
+                # 慢 watcher 只能接触自己那一段的队列和取消信号。
+                if cancel.is_set() or seg_cancel.is_set() or not escort.same_peer_move_current(move):
+                    return
                 if move.get('same_map_relocate'):
                     # 同图换命名落点：不拆连接、不做 same-peer level update（那条路
                     # 对同一 map_id 是明确拒绝的），只换种子 + 原生传送。
@@ -738,7 +776,7 @@ def main():
                         log('escort_same_map_relocated', map_id=move['level'],
                             variant=move.get('variant'))
                     except Exception as exc:
-                        log('escort_same_map_relocate_failed', error=str(exc)[:160])
+                        log('escort_same_map_relocate_failed', error=type(exc).__name__)
                     return
                 ws_intent_token = escort.begin_same_peer_ws_intent(move)
                 segment_rejoin_state['leader_same_peer'] = True
@@ -814,19 +852,18 @@ def main():
                 """T74-R3：把每次 ticket join 的阶段即时写进 bot 日志。
 
                 staged/connected/join_sent/enter/committed/aborted/换签名/换候选
-                全部带拨号地址、耗时、票的 move_ts 与 sig 前 2 字节（不含凭据）。
+                只转发必要的阶段和数值，票面、签名前缀、拨号记录都不上日志。
                 同时在配对票 commit 后告诉策略“这个目标已经成功同房”，后续同
                 目标的旧票直接 HOLD（不再来回换房）。
                 """
                 name = event.get("event")
-                fields = {k: v for k, v in event.items() if k != "event"}
                 if name == 't75_r3_recovery_open':
                     segment_rejoin_state['_t75_r3_until']=event['until_monotonic']
                 elif name == 't75_r3_recovery_end':
                     segment_rejoin_state.pop('_t75_r3_until',None)
                 if name in _PUMP_EVENT_WHITELIST:
                     try:
-                        log(name, segment=segment_id, **fields)
+                        log(name, segment=segment_id, **map_recovery.pump_fields(event))
                     except Exception:
                         pass
                 if name == "move_committed":
@@ -846,20 +883,25 @@ def main():
                                         owner_present=owner_present,
                                         on_pump_event=on_pump_event) or latest
         except Exception as exc:  # run_connection 自己会兜底，这里只防意外
-            final = {**latest, "phase": "failed", "error_code": type(exc).__name__}
+            final = {**latest, "phase": "failed", "error_code": "runner_exception",
+                     "transport_closed": False, "exception_class": type(exc).__name__}
         finally:
             seg_cancel.set()
             # A blocked I/O operation must not hold up the connection loop forever.
             for worker in (watcher, move_watcher):
                 worker.join(timeout=0.25)
             segment_rejoin_state.pop('_t75_r3_until',None)  # 窗口绝不跨段继承。
+            segment_rejoin_state["leader_same_peer"] = False  # 排队后尚未消费就掉线也要恢复看门狗。
             rejoin_state.update(dict(segment_rejoin_state))
             map_state.finish(segment)
             if tracker is not None:
                 tracker.end_segment()
         lived = round(time.monotonic() - started, 1)
-        log("segment_end", segment=segment, lived=lived, **{k: final.get(k) for k in (
-            "phase", "reason", "error_code", "http_status", "move_completed", "move_forced_closed",
+        log("segment_end", segment=segment, lived=lived,
+            exception_code=map_recovery.known_cause(final.get("exception_code")),
+            **{k: final.get(k) for k in (
+            "phase", "error_code", "http_status", "transport_closed", "move_completed", "move_forced_closed",
+            "same_peer_failure_stage", "same_peer_source_map", "same_peer_target_map",
             "remote_disconnect_code", "long_actor_frames", "reply_count", "crc_failures",
             "registration_unexpected_type", "registration_unexpected_len",
             "registration_unexpected_same_enter", "registration_busy_replies", "registration_dup_enter",
@@ -873,19 +915,30 @@ def main():
             "ticket_join_failed", "ticket_join_error", "owner_rejoin_requested",
             "owner_rejoin_ticket_miss", "owner_rejoin_staged", "owner_rejoin_committed",
             "owner_rejoin_aborted", "owner_rejoin_action", "move_others_injected",
-            "owner_in_roster", "owner_in_roster_after_move", "exception_class", "exception_code",
+            "owner_in_roster", "owner_in_roster_after_move", "exception_class",
             # T74-R2：票面/拨号分离、失败回执、主人离开跟随
             "ticket_dial_attempts", "ticket_dial_retries", "ticket_dial_source",
             "ticket_origin_source", "ticket_fail_replies", "ticket_join_server_disconnect",
             "owner_left_room", "owner_gone",
             # T74-R3：配对票即时阶段/换候选/换签名/被 split Move 取代
-            "ticket_join_stage", "ticket_join_elapsed_ms", "ticket_join_dial",
-            "ticket_join_move_ts", "ticket_sig_fallback", "pairing_fail_replies",
+            "ticket_join_stage", "ticket_join_elapsed_ms", "ticket_sig_fallback", "pairing_fail_replies",
             "external_move_superseded", "external_move_busy_retry")})
 
-        if final.get('same_peer_level_update_failed') or final.get('error_code') == 'same_peer_level_update_failed':
-            log('stopped',reason='same_peer_level_update_failed_no_room_retry')
+        if cancel.is_set():
+            log("stopped", reason="cancelled")
             return
+        if final.get("transport_closed") is False or final.get("error_code") == "close_failed":
+            log("stopped", reason="close_unconfirmed")
+            return
+        if lived >= 300 and final.get("registration_transport_acked") is True:
+            retry.attempts = 0
+        if final.get("same_peer_level_update_failed") or final.get("error_code") == "same_peer_level_update_failed":
+            if not map_recovery.recoverable_scene(final, args.map):
+                log("stopped", reason="same_peer_result_uncertain", map_id=args.map)
+                return
+            if not fresh_segment("same_peer_" + final["same_peer_failure_stage"]):
+                return
+            continue
         t95_flipped = False
         # T95（11-22）：神坛新连接加入（好友票/目录开局）开局即被服务器断开 → 门开/门关场景数据翻另一份，
         # 下次重试就用另一份（T94 只接了换房路径，这里补上直接加入路径）。
@@ -901,18 +954,21 @@ def main():
             rejoin_state.pop("t96_retried", None)   # T96：连上过一次就允许下次失败再补试
         if rejoin_state.pop("friend_try", False):
             conn.TICKET_OVERRIDE.pop("fields", None)
+            conn.TICKET_OVERRIDE.pop("ticket", None)
             if lived < 3 and final.get("phase") == "failed":
                 log("friend_join_failed", error=final.get("error_code"))
+                # 好友票只试一次，随后就是普通拉票：不等待，也不占重连次数，否则连续跟图会误停机。
                 # T96：刚因神坛场景数据翻面，马上用另一份再找主人一次（每次失败只补一次）
-                if t95_flipped and not rejoin_state.get("t96_retried"):
+                owner = owner_uuid()
+                if t95_flipped and not rejoin_state.get("t96_retried") and owner in join_players:
                     rejoin_state["t96_retried"] = True
                     try:
-                        if use_friend_ticket(friend_ticket(args.account, owner_uuid(), args.map, wait=2.0, cancel=cancel),
+                        if use_friend_ticket(friend_ticket(args.account, owner, args.map, wait=2.0, cancel=cancel),
                                              rejoin_state, cancel=cancel):
                             log("t96_friend_retry_after_flip")
                     except Exception:
                         pass
-                continue                          # 立刻退回普通拉票
+                continue                          # 未获新好友票则退回普通拉票
             rejoin_state.pop("t96_retried", None)
             log("friend_join_ok", lived=lived)
         if pending_move and not cancel.is_set():   # 跟着哥哥过图/回遇境：换图，下一段用服务器推的票入服
@@ -920,27 +976,13 @@ def main():
             pending_move.clear()
             try:
                 if mv["level"] != args.map:
-                    prepared = conn.prepare_current_long(load_account(args.account), version.cn_build(),
-                                                         mv["level"], variant=mv.get("variant"))
-                    seed = prepared.current_inputs.actor_bytes()
-                    if cancel.is_set():
+                    relink = (pose_ctl.last_social if pose_ctl is not None and not mv.get("escort_leader")
+                              and pose_ctl.linked_with(owner_uuid()) else None)
+                    if not map_recovery.switch_scene(args, mv["level"], mv.get("variant"), "move_switch",
+                                                      prepare_scene, pose_ctl, acceptor, cancel, log):
                         break
-                    args.map = mv["level"]
-                    args.variant = mv.get("variant")
-                    if pose_ctl is not None:
-                        relink = (pose_ctl.last_social if not mv.get("escort_leader")
-                                  and pose_ctl.linked_with(owner_uuid()) else None)
-                        # T22：换图前丢掉旧图的同图传送快照，防止失败回滚写回旧种子。
-                        if (pose_ctl is not None and getattr(pose_ctl, "_escort_travel", None) is not None):
-                            pose_ctl._escort_travel.drop_same_map_snapshot("move_switch")
-                        pose_ctl.switch_map(seed, args.map,
-                                            ground_ref=_spawn_reference(prepared),
-                                            variant=args.variant,
-                                            source="move_switch")
-                        if relink:                    # 进新图后哥哥一出现就恢复牵手/背背（新段 reset 之后才装上）
-                            pending_relink.update(who=relink["who"], kind=relink["kind"])
-                    if acceptor is not None:
-                        acceptor.map_id = args.map
+                    if relink and pose_ctl.last_social is relink and pose_ctl.linked_with(owner_uuid()):
+                        pending_relink.update(who=relink["who"], kind=relink["kind"])
                 if cancel.is_set():
                     break
                 if mv.get("ticket"):
@@ -959,9 +1001,13 @@ def main():
                         use_friend_ticket(t, rejoin_state, cancel=cancel)   # 好友票、others 带上哥哥：直接进他那间房
                     else:
                         cancel.wait(FOLLOW_DELAY)
+            except map_recovery.SceneInstallFailed:
+                log("stopped", reason="move_switch_install_failed")
+                return
             except Exception as exc:
-                conn.TICKET_OVERRIDE.pop("ticket", None)
-                log("move_switch_failed", error=str(exc)[:200])
+                log("move_switch_failed", error=type(exc).__name__)
+                if not fresh_segment("move_switch_failed"):
+                    return
             continue
         if rejoin.is_set() and not cancel.is_set():
             log("rejoin", reason="JOIN 目标不在房间里（多半是服务器把小光单独 Move 走了），重新拉票回去")
@@ -971,24 +1017,19 @@ def main():
                 t = friend_ticket(args.account, owner, None, wait=0, cancel=cancel)   # 哥哥可能在别的图
                 if t and t.get("level") and t["level"] != args.map:
                     if has_capture(own_uuid, t["level"]):
-                        prepared = conn.prepare_current_long(load_account(args.account), version.cn_build(),
-                                                             t["level"])
-                        seed = prepared.current_inputs.actor_bytes()
-                        if cancel.is_set():
-                            break
                         log("rejoin_other_map", believed=args.map, real=t["level"])
-                        args.map = t["level"]
-                        args.variant = None
-                        if pose_ctl is not None:
-                            escort = getattr(pose_ctl, "_escort_travel", None)
-                            if escort is not None:
-                                escort.drop_same_map_snapshot("rejoin_other_map")
-                            pose_ctl.switch_map(seed, args.map,
-                                                ground_ref=_spawn_reference(prepared),
-                                                variant=None,
-                                                source="rejoin_other_map")
-                        if acceptor is not None:
-                            acceptor.map_id = args.map
+                        try:
+                            if not map_recovery.switch_scene(args, t["level"], None, "rejoin_other_map",
+                                                              prepare_scene, pose_ctl, acceptor, cancel, log):
+                                break
+                        except map_recovery.SceneInstallFailed:
+                            log("stopped", reason="rejoin_install_failed")
+                            return
+                        except Exception as exc:
+                            log("rejoin_other_map_failed", error=type(exc).__name__)
+                            if not fresh_segment("rejoin_prepare_failed"):
+                                return
+                            continue
                     else:
                         log("rejoin_other_map", believed=args.map, real=t["level"], why="这个号没有这张图的录制")
                         t = None
@@ -1006,14 +1047,8 @@ def main():
             log("stopped", reason="需要人工处理（凭据或票据请求被拒，自动续期也没成功）")
             return
         renewed_once = False
-        # 活过 5 分钟的段算稳定，重置退避计数
-        retries = 0 if lived >= 300 else retries + 1
-        if retries > args.max_retries:
-            log("stopped", reason="连续重连失败次数过多")
+        if not retry.wait("connection_failed", args.map):
             return
-        wait = min(120, 5 * 2 ** max(0, retries - 1))
-        log("reconnect_wait", seconds=wait, retries=retries)
-        cancel.wait(wait)
 
 
 def _owner_stale(tracker, owner, limit=6.0):

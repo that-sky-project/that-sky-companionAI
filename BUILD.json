@@ -1,7 +1,7 @@
 {
   "base_version": "1.0.5",
-  "release": "1.0.5-desktop-ui.10.2-terrainfix.37",
-  "client_revision": "r10.2-terrainfix.37",
+  "release": "1.0.5-desktop-ui.10.2-terrainfix.40",
+  "client_revision": "r10.2-terrainfix.40",
   "frontend": "Twilight cloud-sea redesign (night/dawn themes, starfield, motion layer) over preserved r9 controls and APIs",
   "baseline_source_commit": "78f1d73e7b3e73b3f32d0d706405346dc196c590",
   "current_revision_verification": {
@@ -10,10 +10,10 @@
     "external_services_used": false,
     "published": false,
     "source_tests_status": "completed_with_skips",
-    "source_unittest_cases_run": 1387,
-    "source_unittest_cases_passed": 1379,
+    "source_unittest_cases_run": 1451,
+    "source_unittest_cases_passed": 1411,
     "source_unittest_cases_failed": 0,
-    "source_unittest_cases_skipped": 8,
+    "source_unittest_cases_skipped": 40,
     "candidate_live_game_retested": false,
     "backend_smoke_passed": true,
     "exe_host_rebuilt": false,
@@ -1733,6 +1733,62 @@
       "failing_modules": []
     },
     "summary": "Strangers see the real body size; minigames open to everyone in the room",
+    "finished_by": "Codex + Claude",
+    "deployed": false,
+    "published": false
+  },
+  "terrainfix.38": {
+    "date": "2026-12-17",
+    "release": "1.0.5-desktop-ui.10.2-terrainfix.38",
+    "tests": {
+      "modules": 1,
+      "run": 1435,
+      "failed": 0,
+      "skipped": 8,
+      "passed": 1427,
+      "failing_modules": []
+    },
+    "summary": "切换地图后保持自己的装扮和光翼；部分换图失败会自动重连；坐下更稳，坐不上只提示一句；聊天里拦住误发的装扮清单和内部代码",
+    "finished_by": "Codex + Claude",
+    "deployed": false,
+    "published": false
+  },
+  "terrainfix.39": {
+    "date": "2026-12-17",
+    "release": "1.0.5-desktop-ui.10.2-terrainfix.39",
+    "tests": {
+      "modules": 1,
+      "run": 1436,
+      "failed": 0,
+      "skipped": 8,
+      "passed": 1428,
+      "failing_modules": []
+    },
+    "summary": "切换地图后保持自己的装扮和光翼；部分换图失败会自动重连；坐下更稳，坐不上只提示一句；聊天里拦住误发的装扮清单和内部代码",
+    "finished_by": "Codex + Claude",
+    "deployed": false,
+    "published": false
+  },
+  "T177": {
+    "summary": "本机道具目录优先；不可用时直接读取随包的当前版本道具几何。此前的发布整改与测试记录为历史记录。",
+    "bundled_props_path": "app/assets/props/0.16.8-421629",
+    "bundled_props_files": 176,
+    "bundled_props_bytes": 7169642,
+    "catalog_sha256": "80fd5d60e0d22c25ea1a6b75a4469c647f98d6546eb78c285809272d488ff964",
+    "apk_bundled": false
+  },
+  "terrainfix.40": {
+    "date": "2026-12-19",
+    "release": "1.0.5-desktop-ui.10.2-terrainfix.40",
+    "tests": {
+      "modules": 1,
+      "run": 1451,
+      "failed": 0,
+      "skipped": 40,
+      "passed": 1411,
+      "failing_modules": []
+    },
+    "summary": "能坐遇境家具椅和玩家摆放的桌椅（随包带上道具数据）",
     "finished_by": "Codex + Claude",
     "deployed": false,
     "published": false

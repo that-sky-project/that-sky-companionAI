@@ -25,12 +25,32 @@ FORBIDDEN_FILES={'reference-catalog.json','runtime-config.fragment.json','budget
 
 REVIEWED_BINARY_HASHES={'app/bin/libpcre2-8-0.dll': 'c135a87ed0f11eae8ffc4cb469671ff0b3f5d71fab5fb024e9b1e7241ca25b52', 'tests/fixtures/actor_0168_candle.bin': 'f766e8014cf69300c552145c9e48336311b1c85c877d76e2f91c74ff85da0eaf'}
 
+# Only this reviewed export is distributable. Trust shard names and digests
+# from the byte-pinned catalog, never from an unreviewed replacement.
+PROP_ROOT='app/assets/props/0.16.8-421629/'
+PROP_CATALOG_SHA256='80fd5d60e0d22c25ea1a6b75a4469c647f98d6546eb78c285809272d488ff964'
+PROP_MARKER_SHA256='9db37511e6f9a273385e047fdbf261e91b39de9e10d87ba9077d78fc38a3f947'
+
+def _reviewed_props(root):
+    catalog=root/PROP_ROOT/'catalog.json'
+    if not catalog.is_file():return {}
+    raw=catalog.read_bytes()
+    if hashlib.sha256(raw).hexdigest()!=PROP_CATALOG_SHA256:return {}
+    hashes={PROP_ROOT+'catalog.json':PROP_CATALOG_SHA256,
+            PROP_ROOT+'generation.json':PROP_MARKER_SHA256}
+    for entry in json.loads(raw)['props'].values():
+        if entry['shard']:hashes[PROP_ROOT+entry['shard']]=entry['sha256']
+    return hashes
+
 def inspect_tree(root):
     root=Path(root).resolve();findings=[];attributions=[];scanned=0;binary=0
     def add(rel,kind,line=None):
         row={'file':rel,'kind':kind}
         if line is not None:row['line']=line
         findings.append(row)
+    pending_props=_reviewed_props(root)
+    if not pending_props and ((root/'app/xg_paths.py').is_file() or (root/'app/assets/props').exists()):
+        add(PROP_ROOT+'catalog.json','missing_or_unreviewed_props_catalog')
     for sub in ('app','tests','tools'):
         folder=root/sub
         if not folder.is_dir():continue
@@ -40,11 +60,14 @@ def inspect_tree(root):
             vendor=rel.startswith(VENDOR_PREFIXES)
             if path.suffix.lower() in GEOMETRY_EXTENSIONS and not vendor:add(rel,'game_resource_payload')
             if path.name in FORBIDDEN_FILES:add(rel,'input_reference_artifact')
-            if rel.startswith('app/assets/props/') or rel.startswith('app/ref/textrules/'):
-                add(rel,'bundled_generated_game_data')
             if path.name in ('accounts.json','user_config.json') or rel.startswith(('app/secrets/','app/control/','app/logs/')):
                 add(rel,'private_runtime_state')
             raw=path.read_bytes()
+            reviewed_prop=False
+            if rel.startswith('app/assets/props/'):
+                reviewed_prop=pending_props.pop(rel,None)==hashlib.sha256(raw).hexdigest()
+            if rel.startswith('app/ref/textrules/') or (rel.startswith('app/assets/props/') and not reviewed_prop):
+                add(rel,'bundled_generated_game_data')
             try:text=raw.decode('utf-8-sig')
             except UnicodeError:
                 binary+=1
@@ -69,7 +92,7 @@ def inspect_tree(root):
                     if vendor or match.group(1).lower() in PUBLIC_UPSTREAMS:
                         attributions.append({'file':rel,'kind':'public_upstream_attribution'})
                     else:add(rel,'unreviewed_github_identity',number)
-            if path.suffix=='.json' and rel.startswith('app/') and not vendor:
+            if path.suffix=='.json' and rel.startswith('app/') and not vendor and not reviewed_prop:
                 try:doc=json.loads(text)
                 except ValueError:continue
                 def geometry(value):
@@ -79,7 +102,7 @@ def inspect_tree(root):
                     if isinstance(value,list):return any(geometry(v) for v in value)
                     return False
                 if geometry(doc):add(rel,'embedded_mesh_arrays')
-    # Generated receipt/index markers also must not be checked into source under a renamed data root.
+    for rel in sorted(pending_props):add(rel,'missing_props_file')
     unique=[];seen=set()
     for row in findings:
         key=tuple(sorted(row.items()))

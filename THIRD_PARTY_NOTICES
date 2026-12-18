@@ -75,6 +75,14 @@ The root `NOTICE` retains the original distinction between project-owned work,
 third-party materials and game resources. Missing provenance is not converted
 into a blanket project copyright or license grant.
 
+## Generated prop geometry (0.16.8-421629)
+
+`app/assets/props/0.16.8-421629/` contains a generated index, generation
+record and 174 geometry shards derived from build 421629. These are game
+resources, not project code under the AGPL. See `NOTICE` for the distinction.
+The APK itself is not included. The record contains source fingerprints,
+not a license grant.
+
 ## 3dicons V1 desktop illustrations
 
 The desktop embeds three unmodified 3dicons V1 clay PNGs (Star, Chat Bubble

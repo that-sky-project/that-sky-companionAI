@@ -142,7 +142,10 @@ def _expand_runtime_paths(doc):
     out = dict(doc)
     for key in ('assetRoot', 'engineRoot', 'catalogPath', 'propCatalog'):
         value = out.get(key)
-        if isinstance(value, str) and value.startswith('data:'):
+        if key == 'propCatalog' and value == 'data:props/catalog.json':
+            # 本机目录尚不存在时也不搜索其他版本。
+            out[key] = str(xg_paths.PROP_ASSETS / 'catalog.json')
+        elif isinstance(value, str) and value.startswith('data:'):
             p = _data_candidates(value[5:])
             # assetRoot 指的是"资产根"：安装版地形把素材放在 <terrain>/assets 下，
             # 目录行里的 asset_relpath 是 beamo-world-all-v1/... 这种相对 assets 的路径。
@@ -226,23 +229,24 @@ def _bind_placeable_catalog(backend, tracker, config, scene, log):
     if not (callable(getattr(tracker, 'props_snapshot', None))
             and callable(getattr(backend, 'bind_placeables', None))):
         return
-    from skyterrain.props import load_generated_catalog, catalog_registry_names
-    # Empty is an explicit disabled binding, never a packaged/observed fallback.
+    from skyterrain.props import catalog_registry_names
+    # Both sources must pass full validation; never enable observed geometry.
     prop_catalog = {'schema': 'skyterrain-props-v1', 'coordinate_space': 'sky_native', 'props': {}}
     names = {}
     reason = 'props_generated_missing'
-    path = xg_paths.PROP_ASSETS / 'catalog.json'
     try:
+        from xg_gamedata.props import load_runtime_catalog
         configured = config.get('propCatalog')
-        if configured is not None and Path(configured).resolve() != path.resolve():
-            raise ValueError('props_catalog_not_current_generated_root')
-        from qfsky.version_profile import CURRENT_BUILD
-        build = xg_paths.GAME_VERSION.rsplit('-', 1)[-1]
-        expected_build = int(build) if build.isdecimal() else CURRENT_BUILD
-        prop_catalog = load_generated_catalog(path.parent, expected_build=expected_build)
+        # 配置只能指向当前版本的固定入口，不用 resolve 消掉待检查的链接。
+        if configured is not None:
+            path = Path(configured)
+            roots = (xg_paths.PROP_ASSETS, xg_paths.BUNDLED_PROP_ASSETS)
+            if not path.is_absolute() or path not in (root / 'catalog.json' for root in roots):
+                raise ValueError('props_catalog_not_current_root')
+        _, prop_catalog = load_runtime_catalog(xg_paths.PROP_ASSETS)
         names = catalog_registry_names(catalog=prop_catalog)
         reason = 'ready'
-    except (OSError, ValueError, TypeError, ImportError, AttributeError):
+    except (OSError, ValueError, TypeError, OverflowError, ImportError, AttributeError):
         # No exception text/path/identity in diagnostics; one state transition only.
         prop_catalog = {'schema': 'skyterrain-props-v1', 'coordinate_space': 'sky_native', 'props': {}}
         names = {}
@@ -283,6 +287,7 @@ def _load_scene_catalog(path, expected_sha):
 
 class _ClosedGate:
     enabled = True
+    seat_warmup = True
     last_decision = Decision('unavailable', reason='experimental_preparing_or_stopped')
     def choose_motion(self, *a, **kw): return None
     def bind_scope(self, token): return False
@@ -911,6 +916,27 @@ class ExperimentalGroundHook:
         if self._request_label == 'seat' and type(self._request_target) in (str, int):
             return self._request_target
         return (self.c.follow or {}).get('target') or self._idle_target()
+
+    def _seat_warm_request(self):
+        """Only preheat a witnessed seat request. Never set _desired before seat checks."""
+        pending = getattr(self.c, '_sit_pending', None)
+        if (self._desired is not None or not pending or not pending.get('warming')
+                or pending.get('warm_started') or pending['command_seq'] != self.c._command_seq):
+            return None
+        from seat_tilt_runtime import PROP_SEAT_WARM_SECONDS
+        t = self.c.tracker
+        if not 0 <= self.clock() - pending['since'] < PROP_SEAT_WARM_SECONDS or not t.lock.acquire(False):
+            return None
+        try:
+            if (not t.ready or pending['room'] != (t.confirmed_map_id, t.room_generation, t.seat_epoch)
+                    or t.slots.get(pending['slot']) != pending['ref']
+                    or t._slot_versions.get(pending['slot']) != pending['version']
+                    or pending['seat'] in t.seated.values()):
+                return None
+        finally:
+            t.lock.release()
+        self._request_label, self._request_target = 'seat', pending['ref']
+        return pending
 
     def _fresh_build_target(self, config):
         try:
@@ -1707,12 +1733,15 @@ class ExperimentalGroundHook:
                 if self.clock() < getattr(self, '_cold_build_next', 0.):
                     self.status = 'scene_load_backoff'
                     return
-                if self._desired is not None or (getattr(self, '_scene_follow_pending', False) and self.c.follow):
+                warm = self._seat_warm_request()
+                if warm or self._desired is not None or (getattr(self, '_scene_follow_pending', False) and self.c.follow):
                     if not self._fresh_build_target(config):
                         self.status = 'waiting_for_fresh_room_target_or_geometry'
                         return
                     self._cold_build_attempts = getattr(self, '_cold_build_attempts', 0)+1
                     self._future = self._executor.submit(self._build, dict(config), generation)
+                    if warm:
+                        warm['warm_started'] = True
                 return
             if self.c._terrain_social_owns():
                 pause = getattr(self.c, '_stuck_ground_tick', None)

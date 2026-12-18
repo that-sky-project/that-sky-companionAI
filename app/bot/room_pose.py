@@ -27,6 +27,7 @@ from qfsky.map_long0167 import map_long_engine
 import anim_pose
 from seat_tilt_runtime import SeatTiltControllerMixin, upright_action, seat_command
 import prop_motion_guard
+import seat_feedback
 import arrival_snap
 import candle_pose
 import social_accept
@@ -35,6 +36,7 @@ import player_status
 import social_invite
 import stand_guard
 import stand_height
+import actor_appearance
 
 # 2026-11 T23-1：真人跳/飞/跳下跟随。文件缺失/关闭时这些模块完全不参与，
 # 现有行为逐字节不变。导入失败也只是保持旧逻辑。
@@ -1186,12 +1188,13 @@ class PoseController(SeatTiltControllerMixin, threading.Thread):
         # 2026-11-08 T24-2：换装/叫声按号存（5b12 还是 control/，其它号 control/accounts/<id>/）。
         # account 由 long_runner 传进来；没传（老调用/离线测试）就沿用 pose.json 所在目录。
         global CONTROL_DIR
-        CONTROL_DIR = _control_dir_for(control_path, account)
+        self._control_dir = _control_dir_for(control_path, account)
+        CONTROL_DIR = self._control_dir
         import uuid
         self._desktop_account = account
         self._desktop_room = uuid.uuid4().hex
         self.raw_seed = seed               # 录制原样：模板识别、T143 和地面坐标都以它为准
-        self._height_source = stand_height.Source(CONTROL_DIR, account, log) if stand_height.enabled() else None
+        self._height_source = stand_height.Source(self._control_dir, account, log, full=True) if stand_height.enabled() else None
         seed = self._standing_seed(seed)
         self.path, self.seed, self.tracker, self.log, self.stop = Path(control_path), seed, tracker, log, stop
         self.seed_heading = anim_pose.yaw_heading(anim_pose.read(seed)["yaw1"])   # 种子录制时的朝向
@@ -1200,9 +1203,10 @@ class PoseController(SeatTiltControllerMixin, threading.Thread):
         self.base = seed                   # 姿态底板（待机或举烛），动画字段由 post 按时间表覆盖
         self.last_mtime = None
         self._stance_boot_ns = time.time_ns()
-        self._confirmed_attitude = None
+        self._confirmed_attitude = (attitude_of(seed) if self._profile and
+                                    "attitude" in self._profile.outfit else None)
         try:
-            saved = int((CONTROL_DIR / "attitude").read_text(encoding="utf-8").strip())
+            saved = int((self._control_dir / "attitude").read_text(encoding="utf-8").strip())
             if 0 <= saved <= 14 and attitude_of(seed) == saved:
                 self._confirmed_attitude = saved
         except (OSError, ValueError, TypeError, IndexError):
@@ -2049,6 +2053,18 @@ class PoseController(SeatTiltControllerMixin, threading.Thread):
         self.log("explore", toward=bool(toward), waypoints=len(pts),
                  goal=[round(v, 2) for v in pts[-1]])
 
+    @property
+    def _appearance_dir(self):
+        return getattr(self, "_control_dir", CONTROL_DIR)
+
+    @property
+    def _profile(self):
+        source = getattr(self, "_height_source", None)
+        return source.active_profile if source else None
+
+    def _count_actor(self, body):
+        return set_outfit_counter(body, directory=self._appearance_dir, profile=self._profile)
+
     @_appearance_write
     def _set_attitude(self, value):
         """Commit appearance only. Preserve an interaction's motion, hand and seating layers."""
@@ -2060,13 +2076,15 @@ class PoseController(SeatTiltControllerMixin, threading.Thread):
             out = _patch_attitude(body, value)
             if attitude_of(out) != value:
                 raise ValueError("stance_actor_failed")
-            return set_outfit_counter(out)
+            return self._count_actor(out)
         seed = updated(old_seed)
         base = seed if self.base == old_seed else updated(self.base)
         live = updated(active) if active is not None and active != old_seed and active != self.base else (
             seed if active == old_seed else base)
-        CONTROL_DIR.mkdir(parents=True, exist_ok=True)
-        _write_appearance_json(CONTROL_DIR / "attitude", value)
+        self._appearance_dir.mkdir(parents=True, exist_ok=True)
+        _write_appearance_json(self._appearance_dir / "attitude", value)
+        if self._profile:
+            self._profile.local(attitude=value)
         self._confirmed_attitude = value
         self.seed, self.base = seed, base
         self._set_override(live)
@@ -2095,13 +2113,15 @@ class PoseController(SeatTiltControllerMixin, threading.Thread):
         if not 0 <= value <= 15:
             self.log("voice_skipped", value=value, reason="range")
             return False
-        if value not in _owned_voice_ids():
+        if value not in _owned_voice_ids(self._appearance_dir):
             self.log("voice_skipped", value=value, reason="not_owned")
             return False
         try:
-            (CONTROL_DIR / "voice").write_text(str(value), encoding="utf-8")
+            _write_appearance_json(self._appearance_dir / "voice", value)
         except OSError:
             pass
+        if self._profile:
+            self._profile.local(voice=value)
         old_seed = self.seed
         seed = _patch_voice(old_seed, value)
         changed = voice_of(seed) != voice_of(old_seed)
@@ -2138,12 +2158,12 @@ class PoseController(SeatTiltControllerMixin, threading.Thread):
             account = getattr(self, "_desktop_account", None)
             if account:
                 import xg_account
-                if account != xg_account.active_id() or CONTROL_DIR != xg_account.state_dir(account):
+                if account != xg_account.active_id() or self._appearance_dir != xg_account.state_dir(account):
                     return
             if getattr(self, "_voice_gen", None) != gen:
                 return
             before = outfit_counter_of(self.seed)
-            seed = set_outfit_counter(self.seed)          # 单调规则 + 写 control/outfit_counter
+            seed = self._count_actor(self.seed)          # 单调规则 + 写 control/outfit_counter
             n = outfit_counter_of(seed)
             self.seed = seed
             if n is not None:
@@ -2169,12 +2189,14 @@ class PoseController(SeatTiltControllerMixin, threading.Thread):
     def _count_appearance(self, seed, base, live):
         source = getattr(self, "_height_source", None)
         codes = source.codes if source else None
-        counted = set_outfit_counter(stand_height.patch_actor(seed, codes))
+        counted = self._count_actor(stand_height.patch_actor(seed, codes))
         n = outfit_counter_of(counted)
 
         def sync(body):
             if body == seed:
                 return counted
+            if self._profile and (self._profile.outfit or self._profile.wings):
+                return actor_appearance.reconcile(body, counted)
             body = stand_height.patch_actor(body, codes)
             return _patch_counter(body, n) if n is not None else body
 
@@ -2209,7 +2231,7 @@ class PoseController(SeatTiltControllerMixin, threading.Thread):
         pending = getattr(self, "_pending_chibi_outfit", None)
         height = getattr(self, "_height_source", None)
         changing = height and height.changes(outfit)
-        if (switched_chibi and self._hop_running()) or ((pending or changing) and self._height_pinned()):
+        if ((switched_chibi or self._profile) and self._hop_running()) or ((pending or changing) and self._height_pinned()):
             # Fixed-step Hop pins the Actor seed identity (including outfit).
             # Commit at release, never invalidate an in-air proof for clothing.
             if pending and isinstance(changes, list) and isinstance(pending[1], list):
@@ -2231,18 +2253,24 @@ class PoseController(SeatTiltControllerMixin, threading.Thread):
             return
         if height:
             height.observe(outfit)
+        if self._profile:
+            self._profile.local(outfit)
+            if actor_appearance.clean(outfit):
+                new_seed = height.dress(new_seed)
+                if "attitude" in self._profile.outfit:
+                    self._confirmed_attitude = attitude_of(new_seed)
         new_seed, new_base, new_override = self._count_appearance(new_seed, new_base, new_override)
         try:
-            CONTROL_DIR.mkdir(parents=True, exist_ok=True)
+            self._appearance_dir.mkdir(parents=True, exist_ok=True)
             slots = set(only or ())
             if switched_chibi:
                 slots.add("mask")
             if slots:
-                prev = _read_control_json("outfit_slots.json")
-                _write_appearance_json(CONTROL_DIR / "outfit_slots.json",
+                prev = _read_control_json("outfit_slots.json", self._appearance_dir)
+                _write_appearance_json(self._appearance_dir / "outfit_slots.json",
                                        sorted(slots | {v for v in (prev if isinstance(prev, list) else [])
                                                        if isinstance(v, str)}))
-            _write_appearance_json(CONTROL_DIR / "outfit.json", outfit)
+            _write_appearance_json(self._appearance_dir / "outfit.json", outfit)
         except OSError as exc:
             self.log("outfit_persist_error", error=str(exc)[:160])
         self._remember_chibi(new_seed)
@@ -2378,6 +2406,7 @@ class PoseController(SeatTiltControllerMixin, threading.Thread):
             "landing": None if not isinstance(self._landing, dict) else dict(self._landing),
         }
 
+    @_appearance_write
     def restore_relocation(self, snapshot):
         """恢复传送前的本地种子/落点（不改服务器，也不发传送）。
 
@@ -2408,6 +2437,7 @@ class PoseController(SeatTiltControllerMixin, threading.Thread):
         try:
             self.map_id = snapshot["map_id"]
             self.variant = snapshot["variant"]
+            committed = self.seed
             self.raw_seed = snapshot["raw_seed"]
             self.seed = snapshot["seed"]
             self.base = snapshot["base"]
@@ -2415,6 +2445,8 @@ class PoseController(SeatTiltControllerMixin, threading.Thread):
             source = getattr(self, "_height_source", None)
             if source and source.codes:
                 # Only the landing was rolled back, not a later account update.
+                if self._profile and (self._profile.outfit or self._profile.wings):
+                    self.seed = actor_appearance.reconcile(self.seed, committed)
                 self.seed, self.base, _ = self._count_appearance(self.seed, self.base, self.base)
             self.home = tuple(snapshot["home"])
             self.position = tuple(snapshot["position"])
@@ -2459,6 +2491,7 @@ class PoseController(SeatTiltControllerMixin, threading.Thread):
 
     @_solo_action
     @upright_action
+    @_appearance_write
     def switch_map(self, seed, map_id, *, ground_ref=None, variant=None, source=None):
         """跟着换图/同图换命名落点：换成目标种子，状态清空。
 
@@ -2688,7 +2721,11 @@ class PoseController(SeatTiltControllerMixin, threading.Thread):
             source.bind(raw)
             if source.template and not self._hop_running():
                 source.poll()
-        return with_appearance(stand_height.patch_actor(social_pose.stand(raw), source.codes if source else None))
+        seed = stand_height.patch_actor(social_pose.stand(raw), source.codes if source else None)
+        seed = with_appearance(seed, directory=self._appearance_dir, source=source)
+        if self._profile and "attitude" in self._profile.outfit:
+            self._confirmed_attitude = attitude_of(seed)
+        return seed
 
     def _remember_chibi(self, seed):
         if getattr(self, "_height_source", None):
@@ -2944,7 +2981,10 @@ class PoseController(SeatTiltControllerMixin, threading.Thread):
                 try:
                     got = attitude_of(body)
                     if got is not None and got != confirmed:
-                        body = set_outfit_counter(_patch_attitude(body, confirmed))
+                        if self._profile and self._profile.outfit:
+                            body = actor_appearance.reconcile(body, self.seed)
+                        else:
+                            body = self._count_actor(_patch_attitude(body, confirmed))
                 except (ValueError, TypeError, IndexError, KeyError):
                     body = original
                 self._stance_seed_cache = (confirmed, original, body)
@@ -3287,7 +3327,7 @@ class PoseController(SeatTiltControllerMixin, threading.Thread):
             if (getattr(self, "_home_sit_pending", None) is None
                     and getattr(self, "_sit_pending", None) is None):
                 self._last_sit_failure = {"reason": "no_seat", "seat": None,
-                                          "at": time.time(), "detail": str(detail)}
+                                          "at": time.time()}
         self.log("sit_failed", reason="no_seat", seat=None, detail=str(detail),
                  src="wander", ignored=True)
 
@@ -3379,13 +3419,15 @@ class PoseController(SeatTiltControllerMixin, threading.Thread):
     def _home_pick_seat(self, near):
         free, _book, _proofs, rejected = self._home_seat_snapshot()
         if not free:
+            if "座位当前有人坐" in rejected.values():
+                raise seat_feedback.SeatUnavailable("seat_taken", "座位当前有人坐")
             raise LookupError(self._home_no_seat_reason(rejected))
         # root 旧分支没有距离过滤；新增限制只作用于遇境。
         usable = {sid: info for sid, info in free.items()
                   if sum((float(info[0][i]) - float(near[i])) ** 2 for i in (0, 2)) <= HOME_SEAT_PICK_RANGE ** 2
                   and abs(float(info[0][1]) - float(near[1])) <= HOME_SEAT_PICK_DY}
         if not usable:
-            raise LookupError("附近没有能坐的椅子（实时座位距离太远或不在同一层）")
+            raise seat_feedback.SeatUnavailable("seat_too_far", "实时座位距离太远或不在同一层")
         seat = min(usable, key=lambda sid: _dist(usable[sid][0], near))
         return seat, usable[seat]
 
@@ -3423,19 +3465,20 @@ class PoseController(SeatTiltControllerMixin, threading.Thread):
     def _home_sit_failed(self, reason, seat, detail, *, expected=None):
         if expected is not None and getattr(self, "_home_sit_pending", None) is not expected:
             return
-        if reason == "seat_taken" and detail != "座位当前有人坐":
+        if detail == "座位当前有人坐":
+            reason = "seat_taken"
+        elif reason == "seat_taken":
             reason = "no_seat"
         self._home_sit_pending = None
-        # 取消地形 worker 的已准备请求，避免下一帧又接回旧路线。
-        self._terrain_invalidate(clear_prepared=True)
+        # 仅撤销本次路线；未换房，不能顺带把加载好的地形标成未准备。
+        self._terrain_invalidate()
         self.route = []
         if hasattr(self, "_sit_failed"):
             self._sit_failed(reason, seat=seat, stop=True, detail=detail)
-            self._last_sit_failure["detail"] = str(detail)
         else:
             self.motion = self.after_arrive = None
             self._last_sit_failure = {"reason": str(reason), "seat": seat,
-                                      "at": time.time(), "detail": str(detail)}
+                                      "at": time.time()}
             self.state = {"pose": "idle", "sit_failed": dict(self._last_sit_failure)}
             self.log("sit_failed", reason=str(reason), seat=seat, detail=str(detail))
 
@@ -3467,6 +3510,10 @@ class PoseController(SeatTiltControllerMixin, threading.Thread):
                 or self.social is not None or self._active_running()):
             self.log("sit_command_ignored", reason="home_action_replaced")
             return
+        return self._start_sit(cmd)
+
+    def _start_sit(self, cmd):
+        """两处入口保留各自命令门禁，共用选座、地形预热和入座处理。"""
         if self.sitting is not None:
             return
         air = getattr(self, "_air_motion", None)
@@ -3474,8 +3521,12 @@ class PoseController(SeatTiltControllerMixin, threading.Thread):
             # TASK-j：保留新坐下意图，当前安全飞行继续，落地后有界重试。
             return self._prop_seat_queue_after_air(cmd)
         here = self.motion.pos(time.monotonic()) if self.motion else self.position
-        near_slot, near = (self.tracker.resolve(cmd["near"]) if cmd.get("near")
-                           else (None, here))
+        try:
+            near_slot, near = (self.tracker.resolve(cmd["near"]) if cmd.get("near")
+                               else (None, here))
+        except (LookupError, TypeError, ValueError):
+            self._sit_failed("seat_target_missing")
+            return
         # T23-8：座位走路的参照对象固定成“喊她坐下的人”（near），不再让
         # 地形层用会随新鲜度切换的 _idle_target；找不到 UUID 时留空，由地形
         # 层沿用旧兜底，不改变校验强度。
@@ -3486,17 +3537,26 @@ class PoseController(SeatTiltControllerMixin, threading.Thread):
                     ref = self.tracker.slots.get(near_slot)
             except Exception:
                 ref = None
+            if isinstance(cmd["near"], str) and "-" in cmd["near"] and ref != cmd["near"]:
+                self._sit_failed("seat_target_missing")
+                return
         try:
             seat, info = self._pick_seat(near)
         except LookupError as exc:
             # 找不到空座位：状态里写 sit_failed，聊天侧不能再说“坐下了”。
+            reason = getattr(exc, "reason", "no_seat")
             if self._is_home_map():
-                self._home_sit_failed("no_seat", None, str(exc)[:120])
+                self._home_sit_failed(reason, None, str(exc)[:120])
             else:
-                self._sit_failed("no_seat", detail=str(exc)[:120])
+                self._sit_failed(reason, detail=str(exc)[:120])
             return
         if self._is_home_map() and not self._home_prepare_sit(seat, info, context=cmd.get("home_seat_context")):
             return
+        if self._prop_seat_wait_terrain(seat, info, near_slot, ref):
+            return
+        return self._approach_seat(seat, info, here, near, ref)
+
+    def _approach_seat(self, seat, info, here, near, ref, *, since=None):
         if self._prop_seat_try_interact(seat, info, here, takeover=True):
             return
         (x, y, z), _yaw, src = info
@@ -3510,7 +3570,10 @@ class PoseController(SeatTiltControllerMixin, threading.Thread):
         try:
             stand = self._prop_seat_approach(seat, info, stand, here)
         except (ValueError, TypeError, KeyError) as exc:
-            self._home_sit_failed("unsafe_approach", seat, str(exc)[:120])
+            if self._is_home_map():
+                self._home_sit_failed("unsafe_approach", seat, str(exc)[:120])
+            else:
+                self._sit_failed("unsafe_approach", seat=seat, stop=True, detail=str(exc)[:120])
             return
         self.follow, self.holding, self.candle = None, False, None
         self.after_arrive = {"pose": "_sit_now", "seat": seat, "info": info}
@@ -3522,10 +3585,14 @@ class PoseController(SeatTiltControllerMixin, threading.Thread):
         if started is False:
             if self._is_home_map():
                 self._home_sit_pending = None
-            self._sit_failed("walk_rejected", seat=seat)
+            unavailable = (getattr(getattr(self, "_terrain_adapter", None), "enabled", False)
+                           and not getattr(self, "_terrain_prepared", False))
+            self._sit_failed("terrain_not_prepared" if unavailable else "walk_rejected", seat=seat)
             return
         # target/info 留着给 1.5 s 直走兜底：地形层不启动也能自己走到座位旁。
-        self._sit_pending = {"since": time.monotonic(), "seat": seat, "near": tuple(near),
+        now = time.monotonic()
+        self._sit_pending = {"since": now if since is None else since, "stuck_ground_since": now,
+                             "seat": seat, "near": tuple(near),
                              "target": tuple(stand), "info": info, "ref": ref,
                              "command_seq": self._command_seq, "direct_checked": False}
         self._last_sit_failure = None
@@ -3617,10 +3684,12 @@ class PoseController(SeatTiltControllerMixin, threading.Thread):
             return self._home_pick_seat(near)
         free, book = self._seat_candidates()
         if not free:
-            raise LookupError("附近没有空座位（这张图还没见过椅子，或都坐满了）")
+            if book:
+                raise seat_feedback.SeatUnavailable("seat_taken", "座位当前有人坐")
+            raise LookupError("本次进房还没确认过座位")
         usable = {sid: v for sid, v in free.items() if self._seat_in_range(v[0], near)}
         if not usable:
-            raise LookupError("附近没有可信的空座位（座位记录都不在本地图范围内）")
+            raise seat_feedback.SeatUnavailable("seat_too_far", "实时座位距离太远或不在同一层")
 
         def score(sid):
             o, _yaw, src = usable[sid]
@@ -3673,6 +3742,7 @@ class PoseController(SeatTiltControllerMixin, threading.Thread):
         ``stop=True`` 用于 20 s 超时：放弃还没坐下的座位路线，停在当前位置，
         不继续走向一个到不了的座位。
         """
+        reason = seat_feedback.failure_code(reason, fields.get("detail"))
         self._prop_seat_cancel_approach("sit_" + str(reason))
         if self._is_home_map():
             self._home_sit_pending = None
@@ -3818,6 +3888,8 @@ class PoseController(SeatTiltControllerMixin, threading.Thread):
         pending = getattr(self, "_sit_pending", None)
         if pending is None:
             return False
+        if pending.get("warming"):
+            return self._prop_seat_warm_tick(pending, now)
         if self._prop_seat_approach_air_wait(pending):
             return False
         if self._is_home_map() and self._home_sit_tick():
@@ -6690,7 +6762,7 @@ class PoseController(SeatTiltControllerMixin, threading.Thread):
             # 走到座位旁时座位被占/记录没了：_sit_now 重新挑也失败。
             self.log("pose_error", error=str(exc)[:200], step="after_arrive")
             if isinstance(cmd, dict) and cmd.get("pose") == "_sit_now":
-                self._sit_failed("seat_taken", seat=cmd.get("seat"), detail=str(exc)[:120])
+                self._sit_failed(getattr(exc, "reason", "seat_taken"), seat=cmd.get("seat"), detail=str(exc)[:120])
         except Exception as exc:
             self.log("pose_error", error=str(exc)[:200], step="after_arrive")
             if isinstance(cmd, dict) and cmd.get("pose") == "_sit_now":
@@ -6709,10 +6781,18 @@ class PoseController(SeatTiltControllerMixin, threading.Thread):
         codes = source.codes
         if codes and getattr(self, "_pending_chibi_outfit", None):
             return  # Let the deferred outfit commit first, as a single appearance.
+        profile = source.active_profile
+        revision = profile.revision if profile else None
         previous, self._stand_fit = self._stand_fit, source.poll()
         live = map_long_engine.POSE_OVERRIDE.get("seed") or self.base
-        if codes != source.codes:
-            self.seed, self.base, live = self._count_appearance(self.seed, self.base, live)
+        refreshed = profile and revision != profile.revision
+        if codes != source.codes or refreshed:
+            seed = source.dress(self.seed) if refreshed else self.seed
+            self.seed, self.base, live = self._count_appearance(seed, self.base, live)
+            if refreshed:
+                if "attitude" in profile.outfit:
+                    self._confirmed_attitude = attitude_of(self.seed)
+                self._remember_chibi(self.seed)
             self._set_override(live)
         elif not previous and self._stand_fit:
             self._set_override(live)
@@ -6733,7 +6813,7 @@ class PoseController(SeatTiltControllerMixin, threading.Thread):
         if bridge is not None:
             bridge.poll(self._set_attitude)
         import desktop_actions
-        desktop_actions.poll_voice(self, CONTROL_DIR)
+        desktop_actions.poll_voice(self, self._appearance_dir)
         if not self.path.exists():
             return
         mtime = self.path.stat().st_mtime_ns
@@ -6743,6 +6823,8 @@ class PoseController(SeatTiltControllerMixin, threading.Thread):
         cmd = json.loads(self.path.read_text(encoding="utf-8"))
         if (source and source.template and cmd.get("pose") == "outfit"
                 and mtime < self._stance_boot_ns and isinstance(cmd.get("outfit"), dict)):
+            if self._profile and self._desktop_account:
+                return  # No previous-generation clothing command may override this account.
             cmd["outfit"] = {k: v for k, v in cmd["outfit"].items() if k not in ("height", "scale")}
         if cmd.get("pose") in ("attitude", "voice", "shout", "desktop_voice") and mtime < getattr(self, "_stance_boot_ns", 0):
             return  # A previous generation's one-shot command is not a new preference.
@@ -6813,71 +6895,7 @@ class PoseController(SeatTiltControllerMixin, threading.Thread):
         if pose == "sit" and (self._is_home_map() or "home_seat_context" in cmd):
             return self._apply_home_sit(cmd, _home_command)
         if pose == "sit":
-            if self.sitting is not None:
-                return
-            air = getattr(self, "_air_motion", None)
-            if air is not None and self.motion is air:
-                return self._prop_seat_queue_after_air(cmd)
-            here = self.motion.pos(time.monotonic()) if self.motion else self.position
-            near_slot, near = (self.tracker.resolve(cmd["near"]) if cmd.get("near")
-                               else (None, here))
-            # T23-8：座位走路的参照对象固定成“喊她坐下的人”（near），不再让
-            # 地形层用会随新鲜度切换的 _idle_target；找不到 UUID 时留空，由地形
-            # 层沿用旧兜底，不改变校验强度。
-            ref = None
-            if near_slot is not None:
-                try:
-                    with self.tracker.lock:
-                        ref = self.tracker.slots.get(near_slot)
-                except Exception:
-                    ref = None
-            try:
-                seat, info = self._pick_seat(near)
-            except LookupError as exc:
-                # 找不到空座位：状态里写 sit_failed，聊天侧不能再说“坐下了”。
-                if self._is_home_map():
-                    self._home_sit_failed("no_seat", None, str(exc)[:120])
-                else:
-                    self._sit_failed("no_seat", detail=str(exc)[:120])
-                return
-            if self._is_home_map() and not self._home_prepare_sit(seat, info, context=cmd.get("home_seat_context")):
-                return
-            if self._prop_seat_try_interact(seat, info, here, takeover=True):
-                return
-            (x, y, z), _yaw, src = info
-            if src == "guess":
-                # 只知道同桌别人的位置：走到那人身边离 0.8 米（朝小光这侧）站好，坐下时客户端按座位号吸附
-                d = max(((here[0] - x) ** 2 + (here[2] - z) ** 2) ** 0.5, 1e-6)
-                x, z = x + (here[0] - x) / d * 0.8, z + (here[2] - z) / d * 0.8
-            # 走到座位旁的高度是“站地面”，不是座位面：参考座位 y - SEAT_HEIGHT 查真实地形。
-            g = self.terrain_ground(x, z, y - SEAT_HEIGHT)
-            stand = (x, g if g is not None else y - SEAT_HEIGHT, z)
-            try:
-                stand = self._prop_seat_approach(seat, info, stand, here)
-            except (ValueError, TypeError, KeyError) as exc:
-                self._sit_failed("unsafe_approach", seat=seat, stop=True, detail=str(exc)[:120])
-                return
-            self.follow, self.holding, self.candle = None, False, None
-            self.after_arrive = {"pose": "_sit_now", "seat": seat, "info": info}
-            if self._is_home_map():
-                self.after_arrive["home_request"] = self._home_sit_pending["request"]
-            self._set_override(self.base)
-            self._walk_ref = ref
-            started = self.walk_to(stand, "seat")
-            if started is False:
-                if self._is_home_map():
-                    self._home_sit_pending = None
-                self._sit_failed("walk_rejected", seat=seat)
-                return
-            # target/info 留着给 1.5 s 直走兜底：地形层不启动也能自己走到座位旁。
-            self._sit_pending = {"since": time.monotonic(), "seat": seat, "near": tuple(near),
-                                 "target": tuple(stand), "info": info, "ref": ref,
-                                 "command_seq": self._command_seq, "direct_checked": False}
-            self._last_sit_failure = None
-            if self.motion is not None:
-                self.state = {"pose": "walk", "to_seat": seat}
-            self.log("seat_pick", seat=seat, source=src, near=[round(v, 2) for v in near])
-            return
+            return self._start_sit(cmd)
         self.after_arrive = None if cmd.get("pose") != "approach" else self.after_arrive
         if cmd.get("pose") not in ("follow", "anim"):
             self.follow = None                 # 除了做表情，别的命令都结束跟随
@@ -7121,7 +7139,7 @@ VOICE_COUNTER_DELAY = 0.45           # T23-7：真人切换时 voice 先变、�
 # body 3691343236 / wing 2245279351 / hair 1229053584 / mask 3663390882 / neck 3800884691 /
 # feet 1532093990 / horn 3680499229 / face 3599986885 / prop 2035109393 / hat 1470462579，与服务器值一一相等。
 # get_outfit 里的 legs / arms 不在 Actor 装扮块里（块固定 10 条记录），只改服务器，见 REPORT。
-OUTFIT_ACTOR_SLOTS = ("body", "wing", "hair", "mask", "neck", "feet", "horn", "face", "prop", "hat")
+OUTFIT_ACTOR_SLOTS = actor_appearance.SLOTS
 OUTFIT_RECORD_TOKENS = 6             # 每条部位记录占 6 个 token
 OUTFIT_TAIL_TOKENS = 6               # 块尾：height bits8、scale bits8、voice bits4、attitude bits4、refreshVersion raw4、seed raw2
 OUTFIT_GROUP_TOKENS = len(OUTFIT_ACTOR_SLOTS) * OUTFIT_RECORD_TOKENS + OUTFIT_TAIL_TOKENS   # 66
@@ -7287,9 +7305,9 @@ def _write_appearance_json(path, value):
             tmp.unlink(missing_ok=True)
 
 
-def _read_control_json(name):
+def _read_control_json(name, directory=None):
     try:
-        return json.loads((CONTROL_DIR / name).read_text(encoding="utf-8"))
+        return json.loads(((directory or CONTROL_DIR) / name).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
 
@@ -7366,24 +7384,24 @@ def with_outfit(seed, outfit=None, only_slots=None):
     return set_outfit_counter(out)
 
 
-def _owned_voice_ids():
+def _owned_voice_ids(directory=None):
     """wardrobe 写叫声前按拥有清单核对后写的 control/voices_owned.json；没有/坏了只认默认叫声 0。
     （红线：Actor 里也绝不出现小光没拥有的叫声，就算有人直接写 control/pose.json。）"""
     try:
-        doc = json.loads((CONTROL_DIR / "voices_owned.json").read_text(encoding="utf-8"))
+        doc = json.loads(((directory or CONTROL_DIR) / "voices_owned.json").read_text(encoding="utf-8"))
         ids = {int(v) for v in doc.get("owned", []) if type(v) is int and 0 <= v <= 15 and v not in (7, 11, 13, 15)}
     except (OSError, ValueError, TypeError, AttributeError):
         ids = set()
     return ids | {0}
 
 
-def _control_voice():
+def _control_voice(directory=None):
     """control/voice 里的叫声编号（0~15，且在已拥有名单里）；没有/非法返回 None。"""
     try:
-        v = int((CONTROL_DIR / "voice").read_text(encoding="utf-8").strip())
+        v = int(((directory or CONTROL_DIR) / "voice").read_text(encoding="utf-8").strip())
     except (OSError, ValueError):
         return None
-    return v if 0 <= v <= 15 and v in _owned_voice_ids() else None
+    return v if 0 <= v <= 15 and v in _owned_voice_ids(directory) else None
 
 
 def with_voice(seed):
@@ -7395,28 +7413,30 @@ def with_voice(seed):
     return set_outfit_counter(out)
 
 
-def with_appearance(seed):
+def with_appearance(seed, *, directory=None, source=None):
     """启动/换图时一次性套用 control/attitude + control/voice + control/outfit.json，整套原子加一次计数。
     如果 control/outfit_slots.json 记录了显式改过的部位，只写这些部位（允许 0 = 脱掉）；
     没有记录时才退回“只写非 0 id”，避免把服务器 0 覆盖掉 Actor 里的默认件。"""
     try:
-        v = int((CONTROL_DIR / "attitude").read_text(encoding="utf-8").strip())
+        v = int(((directory or CONTROL_DIR) / "attitude").read_text(encoding="utf-8").strip())
         if not 0 <= v <= 14:
             v = None
     except (OSError, ValueError):
         v = None
-    vv = _control_voice()
-    outfit = _read_control_json("outfit.json")
+    vv = _control_voice(directory)
+    outfit = _read_control_json("outfit.json", directory)
     out = _patch_voice(seed, vv) if vv is not None else seed
     out = _patch_attitude(out, v) if v is not None else out
     if isinstance(outfit, dict):
-        slots = _read_control_json("outfit_slots.json")
+        slots = _read_control_json("outfit_slots.json", directory)
         only = {s for s in slots if isinstance(s, str)} if isinstance(slots, list) and slots else None
         out = _patch_outfit_ids(out, outfit, only)
-    return set_outfit_counter(out)
+    if source and source.active_profile:
+        return source.count(source.dress(out))
+    return set_outfit_counter(out, directory=directory)
 
 
-def set_outfit_counter(body, fingerprint=None, *, directory=None):
+def set_outfit_counter(body, fingerprint=None, *, directory=None, profile=None):
     """外层计数单调递增：control/outfit_counter 记 {"counter": 用过的最大值, "fingerprint": 上次整套外观指纹}。
     外观指纹变了用 最大值+1；没变（重连/换图/只是改朝向）沿用。旧文件只有 "attitude" 字段时视为指纹缺失，迁移一次。"""
     import synth_capture
@@ -7426,20 +7446,29 @@ def set_outfit_counter(body, fingerprint=None, *, directory=None):
         return body
     here = int.from_bytes(bytes(o._tokens[ids[0]].value), "little")
     fp = fingerprint or outfit_fingerprint(body)
+    if profile and profile.wings:
+        index = synth_capture._index(o)
+        fp += ":" + ",".join(str(o._tokens[index[k][0]].value) for k in actor_appearance.WINGS)
     f = (directory or CONTROL_DIR) / "outfit_counter"
     try:
         rec = json.loads(f.read_text(encoding="utf-8"))
         n, last = int(rec["counter"]), rec.get("fingerprint")
     except (OSError, ValueError, KeyError, TypeError):
         n, last = here, None
-    if last != fp:
-        n = max(n, here) + 1
+    if profile and profile.last_counter:
+        prior, prior_fp = profile.last_counter
+        if prior > n or (prior == n and last is None):
+            n, last = prior, prior_fp
+    if last != fp or here > n:
+        n = max(n, here) + int(last != fp)
         try:
             f.parent.mkdir(parents=True, exist_ok=True)
             _write_appearance_json(f, {"counter": n, "fingerprint": fp})
         except OSError:
             pass
     n = max(n, here) & 0xFFFFFFFF
+    if profile:
+        profile.last_counter = n, fp
     return social_pose.set_groups(body, {OUTFIT_COUNTER: [n.to_bytes(4, "little").hex()]})
 
 

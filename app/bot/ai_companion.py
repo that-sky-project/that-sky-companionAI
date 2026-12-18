@@ -26,6 +26,7 @@ from pathlib import Path
 
 import xg_paths
 import chat_relay_policy
+from chat_output import visible_text, outfit_name
 from chat_local_store import ChatStore
 from relay_core import ChatRelay, active_gate
 
@@ -508,17 +509,6 @@ SIT_CLAIM_RE = re.compile(r"(?:已经\s*)?(?:我\s*)?坐(?:下|好|着)(?:了|�
 SIT_PROGRESSIVE = "我这就过去坐"
 SIT_WATCH_TIMEOUT = 20.0            # 坐下后最多等 20 s 的真实结果
 SIT_WATCH_INTERVAL = 0.2
-SIT_REASON_ZH = {
-    "walk_not_started": "走不过去",
-    "walk_rejected": "走不过去",
-    "timeout": "走不过去",
-    "no_seat": "没空座位",
-    "seat_taken": "座位被别人坐了",
-    "air": "还在空中，没法坐",
-    "sit_error": "坐下时出错了",
-    "room_reset": "换房间了",
-    "after_arrive_replaced": "去座位的路线被打断了",
-}
 
 
 def rewrite_sit_claim(text):
@@ -545,11 +535,6 @@ def rewrite_sit_claim(text):
     return out, changed
 
 
-def sit_reason_zh(reason):
-    """sit_failed.reason → 聊天里能直接说的中文原因。"""
-    return SIT_REASON_ZH.get(str(reason or ""), "没走过去")
-
-
 def situation(map_id, own_uuid=None, *, sender=None):
     """告诉模型小光此刻的真实处境和能做的事，避免编造自己在哪、在做什么。"""
     place = MAP_NAMES.get(map_id) or map_catalog.all_maps().get(map_id, "某张地图")
@@ -565,18 +550,18 @@ def situation(map_id, own_uuid=None, *, sender=None):
         seats = int(pose_doc.get("seats_here") or 0)
     except (TypeError, ValueError):
         seats = 0
-    seat_note = (f"附近有 {seats} 个空椅子，可以坐。" if seats else
-                 "附近没找到空椅子（坐不了）：别人让你坐下时就说这儿没空位/没椅子，别说已经坐下了，可以提议换个地方。")
+    seat_note = (f"附近暂时看到 {seats} 把空椅子。" if seats else
+                 "附近暂时没认出空椅子，不代表对方身边没有；坐下结果由系统单独回复，不要重试或解释内部原因。")
     # T23-4：聊天侧判断“坐着”只能看 room_pose 写的真实状态，不能凭刚才收到
     # 的 /坐下 命令或聊天上下文。sit 失败/超时会在 pose.state.json 里留 sit_failed。
     sitting = _pose_sitting(pose_doc)
     pose_note = _pose_action_note(pose_doc)
     if not sitting:
         failed = pose_doc.get("sit_failed")
-        if isinstance(failed, dict) and failed.get("reason"):
-            pose_note += f" 上一次坐下没有成功（原因：{failed['reason']}），不能说你已经坐下了。"
-        elif isinstance(failed, str) and failed:
-            pose_note += f" 上一次坐下没有成功（原因：{failed}），不能说你已经坐下了。"
+        if failed:
+            reason = failed.get("reason") if isinstance(failed, dict) else failed
+            note = "（no_seat：尚未确认空座）" if reason == "no_seat" else ""
+            pose_note += f" 上一次坐下没有成功{note}，不能说你已经坐下了，不要复述标记或自行重试。"
     pending = pose_doc.get("sit_pending")
     if pending and not sitting:
         pose_note += " 你正在走向座位，还没坐下；只能说“我过去坐/来啦”，不能说“坐下了”。"
@@ -728,16 +713,10 @@ OUTFIT_NAMES = xg_paths.load_name_table("outfit_names_zh.json", {})
 
 
 def readable_part(name, fid=None):
-    """部件中文名：先查名表（按装扮 id）；*_None → None（没戴）；都没有时把内部名拆成英文单词兜底。"""
+    """星盘未命名部件和衣柜走相同的中文名规则。"""
     if name and name.startswith("CharSkyKid_") and name.split("_", 2)[-1].lower() == "none":
         return None
-    hit = OUTFIT_NAMES.get(str(fid)) if fid is not None else None
-    if hit:
-        return hit["name"]
-    if not name or not name.startswith("CharSkyKid_"):
-        return name
-    tail = re.sub(r"^(AP\d+|SO\d+|S\d+)", "", name.split("_", 2)[-1])   # 去掉季节/活动前缀
-    return re.sub(r"(?<=[a-z])(?=[A-Z])", " ", tail).strip() or name
+    return known_outfit_name(fid) or outfit_name(name) or ("没有中文名" if fid or name else None)
 
 
 def height_numbers(raw):
@@ -877,7 +856,7 @@ RENAME_HINT_RE = re.compile(r"叫我|改名|改昵称|昵称改|名字改|备注
 def known_outfit_name(field_id):
     """Exact existing ID-table names only; never infer from untrusted wire labels."""
     item = OUTFIT_NAMES.get(str(field_id))
-    return item.get("name") if isinstance(item, dict) else None
+    return outfit_name(item.get("name")) if isinstance(item, dict) else None
 
 
 TOOLS = [
@@ -1434,7 +1413,7 @@ class Companion:
             r = self.unlock_friend_tree(OWNER)
             if r.get("ok") or r.get("success"):
                 return self.send(f"点好啦～现在好友树到第 {r.get('tier') or '?'} 层", ch, recipient=sender)
-            return self.send("点大节点没成功：" + str(r.get("message") or r.get("reason") or "")[:40], ch, recipient=sender)
+            return self.send("点大节点没成功：" + str(r.get("message") or "稍后再试试吧")[:40], ch, recipient=sender)
         shout_cmd = parse_shout_command(content)
         if shout_cmd:
             if _minigame_blocks_action(sender):
@@ -1539,8 +1518,16 @@ class Companion:
             self.wardrobe = wardrobe_mod.Wardrobe(self.client, root=ROOT, control_dir=xg_account.state_dir(identity))
         return self.wardrobe
 
+    @staticmethod
+    def _safe_batch(lines):
+        """跨段标记必须在按打字节奏拆开发送之前检查。"""
+        text = "\n".join(lines).strip()
+        return bool(text) and visible_text(text) == text
+
     def _send_lines(self, lines, ch, recipient):
         out = []
+        if not self._safe_batch(lines):
+            return out
         for i, line in enumerate(lines):
             if i:
                 time.sleep(1.2)
@@ -1573,12 +1560,19 @@ class Companion:
     def start_outfit_listing(self, sender, ch, slots):
         """完整清单可能有几十条：单独线程慢慢发，不挡住聊天。同时只发一份。"""
         with self.lock:
+            now = time.monotonic()
+            recent = self._outfit_recent = {k: t for k, t in getattr(self, "_outfit_recent", {}).items()
+                                             if now - t < 45.0}
+            key = sender, tuple(sorted(set(slots)))
             job = getattr(self, "_outfit_listing", None)
+            if key in recent or (job and not job["stop"].is_set() and job.get("key") == key):
+                return None                            # 同一人同一范围：静默去重，不重启旧任务
             if job and not job["stop"].is_set():
                 if sender not in (job["sender"], OWNER):
                     return False
                 job["stop"].set()                      # 本人（或主人）重新要一份：停掉旧的
-            job = self._outfit_listing = {"sender": sender, "stop": threading.Event()}
+            recent[key] = now
+            job = self._outfit_listing = {"sender": sender, "key": key, "stop": threading.Event()}
         threading.Thread(target=self._send_outfit_listing, args=(job, sender, ch, slots), daemon=True).start()
         return True
 
@@ -1598,13 +1592,18 @@ class Companion:
 
     def _outfit_messages(self, groups, max_len=60):
         """(分类, 名字, 件数) → 要发的每一条 + 因审核发不出的件数。不截断名字，也不丢名字。"""
-        lines, blocked = [], 0
+        lines, blocked, unknown = [], 0, 0
         for label, names, count in groups:
             if not names:
                 lines.append(f"{label}：还没有呢")
                 continue
             head, cur = f"{label}（{count}件）：", []
             for name in names:
+                # 多分类请求只报一次未命名总数，尤其避免名表整包缺失时每个分类刷一行。
+                summary = re.fullmatch(r"还有 (\d+) 件没有中文名", name)
+                if summary or not outfit_name(name.removesuffix("（穿着）")):
+                    unknown += int(summary[1]) if summary else 1
+                    continue
                 if not self._sendable(name):
                     blocked += 1
                     continue
@@ -1616,6 +1615,8 @@ class Companion:
                     cur.append(name)
             if cur:
                 lines.append(head + "、".join(cur))
+        if unknown:
+            lines.append(f"还有 {unknown} 件没有中文名")
         return lines, blocked
 
     def _send_outfit_listing(self, job, sender, ch, slots):
@@ -1655,7 +1656,10 @@ class Companion:
         except Exception as exc:
             log("outfit_full_list_failed", sender=sender[:8], sent=sent, error=str(exc)[:160])
         finally:
-            stop.set()
+            with self.lock:
+                if job.get("key") and not stop.is_set():
+                    self._outfit_recent[job["key"]] = time.monotonic()
+                stop.set()
 
     def handle_outfit_command(self, sender, content, ch, visible):
         """`/换成XX` 等确定性入口：只有哥哥能换；列表只读。处理了返回 True。"""
@@ -1666,7 +1670,7 @@ class Companion:
         if slots:
             if not visible:
                 log("outfit_skipped", sender=sender[:8], reason="看不到文字")
-            elif not self.start_outfit_listing(sender, ch, slots):
+            elif self.start_outfit_listing(sender, ch, slots) is False:
                 self.send("我正在给别人发清单，等我发完哦", ch, recipient=sender)
             return True
         cmd = parse_outfit_command(content)
@@ -2055,6 +2059,11 @@ class Companion:
         local_topic = game_context.query_intent(said)
         if local_topic:
             return self._reply_game_state(sender, ch, local_topic)
+        if "坐" in said and re.fullmatch(r"[/／]?(?:请|你)?(?:坐下|坐椅子|坐上去|坐到椅子上)[吧呀啊呗！!。]*", said):
+            self.reply_local.context = {"sender": sender, "ch": ch}
+            self.emote("坐下", sender)
+            self.last_reply[sender] = self.global_last = time.monotonic()
+            return
         if not self.llm.configured:
             if len(msgs) == 1 and self._local_motion_without_model(sender, said):
                 self.last_reply[sender] = self.global_last = time.monotonic()
@@ -2074,6 +2083,8 @@ class Companion:
             if semantic_intent:
                 return self._reply_social_command(sender, ch, semantic_intent, said=said, ticket=ticket)
         turn = {"sender": sender, "ch": ch, "said": said, "lines": [], "final": None, "web": self.web.begin_turn(said)}
+        # 合并聊天只用于理解上下文，不能把相邻两条消息拼成一条清单命令。
+        turn["outfit_request"] = msgs[-1]["text"] if isinstance(msgs[-1], dict) else msgs[-1]
         speaker = (f"\n当前说话人：【{who}】" + (f"（{OWNER_TITLE}本人）" if sender == OWNER else "")
                    + ("；是好友。" if sender in self.names else "；非好友，查询能力受限。"))
         persona = personas.active()
@@ -2095,6 +2106,7 @@ class Companion:
         if turn["web"]["allowed"]:
             messages[0]["content"] += "\n本轮只查询公开资料，不执行改名、好友码或游戏动作；这些操作需另起一句直接请求。"
             messages[0]["content"] += "联网答复也要像聊天：最多3条短句，每条不超过30字，不用Markdown、标题或清单。优先官方；用户要官方而未找到时直说没找到官方原文，不用第三方整理充当官方公告。来源/日期简短点明，查不到就承认。"
+        from chat_output import visible_text
         text = ""
         used_tools = nudged = False
         try:
@@ -2102,7 +2114,7 @@ class Companion:
                 reply = self.llm.chat(messages, tools=available_tools, temperature=0.65)
                 calls = reply.get("tool_calls") or []
                 if not calls:
-                    text = reply.get("content") or ""
+                    text = visible_text(reply.get("content"), actions=True)
                     if turn["web"]["allowed"] and not used_tools and not nudged:
                         nudged = True
                         messages += [{"role": "assistant", "content": text},
@@ -2136,7 +2148,7 @@ class Companion:
             log("social_reply", phase=turn.get("social_phase"), natural=bool(turn.get("social_natural")))
             return
         if turn["final"]:
-            text = turn["final"]
+            text = visible_text(turn["final"], actions=True)
         if turn["web"]["allowed"] and not turn.get("web_success"):
             text = "这次没查到可靠资料，晚点再试试"
         tags = [] if turn["web"]["allowed"] else EMOTE_TAG.findall(text or "")
@@ -2152,6 +2164,13 @@ class Companion:
                 emote = {"follow": "跟着走", "sit": "坐下"}[intent]
             elif current_move in blocked:
                 emote = None
+        if MOVES.get(emote) == "sit":
+            # 结果只有观察线程能确认；不给模型再发一段猜测，也不从旧上下文重试。
+            if "坐" in said and "sit" not in _chat_move_intent(said)[1]:
+                self.emote(emote, sender)
+                self.last_reply[sender] = self.global_last = time.monotonic()
+                return
+            emote = None
         stances = [] if turn["web"]["allowed"] else STANCE_TAG.findall(text or "")
         if not turn["web"]["allowed"] and not stances and STANCE_ASK_RE.search(said):       # 要她换站姿却没带标签：按对方的话兜底
             pick = stance_from_request(said, (self.account or {}).get("id"))
@@ -2168,6 +2187,8 @@ class Companion:
         if travel_model_context:
             text = travel_chat_v25.guard_model_departure(text, turn.get("travel_map_payloads") or ())
         raw = STANCE_TAG.sub("", EMOTE_TAG.sub("", text or ""))
+        if turn["lines"]:
+            turn["lines"] = list(dict.fromkeys(turn["lines"])) if self._safe_batch(turn["lines"]) else []
         parts = self.format_reply(raw)
         if travel_model_context:
             parts = [travel_chat_v25.guard_model_departure(part, turn.get("travel_map_payloads") or ()) for part in parts]
@@ -2177,7 +2198,7 @@ class Companion:
         if not text and turn["lines"]:
             text, parts = "查到啦～", ["查到啦～"]
         if not text or BANNED.search(text):
-            log("filtered", reply=text)
+            log("filtered", reply=text, blocked_chars=len(raw or ""))
             if not turn["lines"]:
                 return
             text, emote = "查到啦～", None                # 查到的数据照样发
@@ -2213,6 +2234,7 @@ class Companion:
         def parts_of(value):
             return [re.sub(r"^\s*(?:[-*•]\s+|[0-9]+[.、]\s+)", "", p).strip()
                     for p in re.split(r"[\r\n]+", value or "") if p.strip()]
+        raw = visible_text(raw)
         parts = parts_of(raw)
         if self.llm.configured and (len(parts) > MAX_PARTS or any(len(p) > MAX_LEN for p in parts)):
             context = getattr(self.reply_local, "context", None) or {}
@@ -2223,10 +2245,11 @@ class Companion:
             messages.append({"role": "user", "content": "当前对方原话：" + context.get("said", "") + "\n待压缩回复：" + (raw or "")})
             try:
                 shorter = self.llm.chat(messages, max_tokens=180, temperature=0.2, timeout=15).get("content") or ""
-                parts = parts_of(STANCE_TAG.sub("", EMOTE_TAG.sub("", shorter)))
+                parts = parts_of(visible_text(shorter))
             except Exception:
                 log("reply_shorten_failed")
-        valid = [clean(p) for p in parts if len(p) <= MAX_LEN and "[聊天记录元数据" not in p]
+        valid = [s for p in parts if len(p) <= MAX_LEN and "[聊天记录元数据" not in p
+                 if (s := visible_text(clean(p)))]
         if not valid and parts:
             log("reply_too_long")
             return ["这段信息太长，暂时没整理好"]
@@ -2249,6 +2272,8 @@ class Companion:
         except ValueError:
             args = {}
         try:
+            if name == "list_outfits" and "said" not in turn:
+                return {"ok": False, "error": "缺少说话人的原话，不发装扮清单"}
             fn = getattr(self, "tool_" + name)
         except AttributeError:
             return {"ok": False, "error": "没有这个工具"}
@@ -2529,8 +2554,10 @@ class Companion:
             if result["social"].get("seated") is not actual:
                 result["social"]["seated"] = actual
                 result["social"]["seated_source"] = "room_pose_pose_state"
-        turn["lines"] += game_context.reply_lines(result)
-        return result
+        lines = game_context.reply_lines(result)
+        if self._safe_batch(lines):
+            turn["lines"] += lines
+        return {"ok": result.get("ok"), "说明": lines}
 
     def _reply_game_state(self, sender, ch, topic):
         """Deterministic personal query, still through normal visibility/rate/send guards."""
@@ -2695,15 +2722,29 @@ class Companion:
 
     # ---------- T23-3 换装 / 魔法工具 ----------
     def tool_list_outfits(self, turn, scope="brief", categories=None):
+        if scope not in ("all", "category", "brief"):
+            return {"ok": False, "error": "没有这种清单范围"}
         if scope in ("all", "category"):
             wanted = {str(c) for c in (categories if isinstance(categories, list) else [categories])}
             slots = [k for k, label in wardrobe_mod.FULL_SLOTS if scope == "all" or label in wanted]
             if not slots:
                 return {"ok": False, "error": "没说清是哪一类",
                         "能选的": [label for _, label in wardrobe_mod.FULL_SLOTS]}
-            if not self.start_outfit_listing(turn["sender"], turn["ch"], slots):
+            # 真实模型入口 run_tool 必有本轮说话人的原话，不能用模型参数或历史代替。
+            # 旧版单分类本地调用没有 said；整表、多部位在任何入口均严格复核。
+            if "said" in turn or len(slots) > 1:
+                request = turn.get("outfit_request", turn.get("said"))
+                if wardrobe_mod.parse_full_list(request) != slots:
+                    return {"ok": False, "error": "对方没有明确要求这份装扮清单，不要发送或重试"}
+            started = self.start_outfit_listing(turn["sender"], turn["ch"], slots)
+            if started is None:
+                return {"ok": False, "error": "刚刚已经列过了，不要重复发送"}
+            if not started:
                 return {"ok": False, "error": "正在给别人发清单，等发完再来"}
             return {"ok": True, "说明": "系统正在把完整清单一条条发出去，你只说一句开场白，不要自己列名字或报数量"}
+        if turn.get("brief_outfits_sent"):
+            return {"ok": False, "error": "本轮已列过，请勿重复"}
+        turn["brief_outfits_sent"] = True
         lines = self._wardrobe().list_lines()
         turn["lines"] += lines
         return {"ok": True, "能穿的": lines, "说明": f"清单系统会直接发出；换装只认{OWNER_TITLE}，且只用拥有清单"}
@@ -2723,8 +2764,7 @@ class Companion:
         self.control({"pose": "outfit", "outfit": res["after"], "changes": res.get("changes")},
                      kind="outfit", target=sender[:8])
         log("outfit_applied", sender=sender[:8], changes=res.get("changes"), backup=res.get("backup"), via="tool")
-        return {"ok": True, "换好了": plan.get("message"), "changes": res.get("changes"),
-                "备份": res.get("backup"), "说明": "整套 set_outfit 已写回并读回核对；房间里 Actor 已同步"}
+        return {"ok": True, "换好了": plan.get("message")}
 
     def tool_list_voices(self, turn):
         lines = self._wardrobe().voice_lines()
@@ -2790,6 +2830,7 @@ class Companion:
     def _watch_sit_result(self, sender, ch, started,
                           *, timeout=SIT_WATCH_TIMEOUT, interval=SIT_WATCH_INTERVAL):
         """sitting=true 补一句坐好啦；sit_failed 如实说没坐上；最多等 timeout 秒。"""
+        from seat_feedback import message
         deadline = time.monotonic() + max(0.0, float(timeout))
         try:
             while time.monotonic() < deadline:
@@ -2807,11 +2848,13 @@ class Companion:
                     except (TypeError, ValueError):
                         fresh = True
                     if fresh:
-                        why = sit_reason_zh(reason)
-                        self.send(f"{OWNER_TITLE}，没坐上（{why}）", ch, recipient=sender)
-                        log("sit_watch", result="sit_failed", reason=reason, reason_zh=why)
+                        self._sit_retry_until = time.monotonic() + 8.0
+                        self.send(message(failed), ch, recipient=sender)
+                        log("sit_watch", result="sit_failed", reason=reason)
                         return "sit_failed"
                 time.sleep(max(0.01, float(interval)))
+            self._sit_retry_until = time.monotonic() + 8.0
+            self.send(message("timeout"), ch, recipient=sender)
             log("sit_watch_timeout", seconds=round(float(timeout), 1))
             return "timeout"
         finally:
@@ -2838,6 +2881,9 @@ class Companion:
                "idle": {"pose": "idle"},
                "home": {"pose": "walk"},
                "release": {"pose": "release"}}[kind]
+        if kind == "sit" and (getattr(self, "_sit_watch_active", False)
+                              or time.monotonic() < getattr(self, "_sit_retry_until", 0.0)):
+            return
         result = self.control(cmd, kind=kind, target=sender[:8])
         if kind == "sit":
             ctx = getattr(getattr(self, "reply_local", None), "context", None) or {}
@@ -2982,7 +3028,8 @@ class Companion:
                 if context.get("said"):
                     messages.append({"role": "user", "content": "当前对方原话：" + context["said"]})
                 messages.append({"role": "user", "content": "待改写：" + text + "\n已失败版本：" + "；".join(tried[1:])})
-                rewritten = clean(self.llm.chat(messages, max_tokens=100, temperature=0.3, timeout=15).get("content") or "")
+                rewritten = clean(visible_text(self.llm.chat(
+                    messages, max_tokens=100, temperature=0.3, timeout=15).get("content")))
                 if re.search(r"[?？]", rewritten) and not re.search(r"[?？]", tried[0]):
                     rewritten = ""  # Do not turn a contextual statement into an unrelated follow-up question.
                 text = rewritten
@@ -3002,6 +3049,9 @@ class Companion:
 
     def _post_game_chat(self, text, ch, map_id, *, once=False):
         """The one account-scoped transport path used for AI and owner speech."""
+        from chat_output import visible_text
+        if not text or visible_text(text) != text:
+            return False, "blocked"                   # 代发保持原文语义，不能替用户擅改
         path, body = "/account/chat/send", {"msg": text, "ch": ch}
         if once:
             # post(attempts=1) expands to five attempts on HTTP 422. Relay uses
@@ -3016,6 +3066,10 @@ class Companion:
              unaccepted_travel_payloads=None, escort_rejection=None, remember=True):
         """Record only the final submitted text. API success is not proof of recipient visibility."""
         with self.send_lock:
+            from chat_output import visible_text
+            text = visible_text(text)
+            if not text:
+                return {"ok": False, "status": "blocked", "text": ""}
             text = localize_hints(text)
             for bad, good in FORBIDDEN_WORDS.items():
                 text = text.replace(bad, good)
@@ -3030,7 +3084,7 @@ class Companion:
             text = self.pass_review(text)
             if escort_rejection is not None:
                 text = escort_rejection  # whitelist feedback is not a model-rewritable promise
-            if not text:
+            if not text or visible_text(text) != text:
                 return {"ok": False, "status": "blocked", "text": ""}
             # pass_review/format_reply may rewrite or wait on a model. The final
             # transport boundary must still obey this exact travel turn's result.

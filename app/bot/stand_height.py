@@ -7,6 +7,9 @@ import struct
 from pathlib import Path
 import tempfile
 import threading
+import time
+
+import actor_appearance
 
 
 def enabled():
@@ -141,12 +144,12 @@ def direct_seed(engine, source=None):
         source.bind(raw)
         source.poll()
         codes = source.codes
-    if codes != cached[3]:
+    key = (codes, source.profile.revision if source and source.profile else None)
+    if key != cached[3]:
         body = patch_actor(raw, codes)
         if source is not None:
-            from room_pose import set_outfit_counter
-            body = set_outfit_counter(body, directory=source.path.parent)
-        engine._height_seed = cached = (raw, source, True, codes, body)
+            body = source.count(source.dress(body))
+        engine._height_seed = cached = (raw, source, True, key, body)
     return cached[4]
 
 
@@ -211,7 +214,9 @@ def remember(directory, outfit):
                 pass
 
 
-def _fetch(account):
+def _fetch(account, *, full=False):
+    if full:
+        return actor_appearance.fetch(account)
     import stance
     _, outfit = stance.current(stance.client(account))
     return numbers(outfit)
@@ -234,7 +239,7 @@ def _read(path):
 
 class Source:
     """One account. The controller reads files at bind/poll, never during rendering."""
-    def __init__(self, directory, account, log):
+    def __init__(self, directory, account, log, *, full=False):
         self.path = Path(directory) / _CACHE
         self.account, self.log = account, log
         self.raw = self.pair = self.fit = self.stamp = None
@@ -242,12 +247,43 @@ class Source:
         self.worker = None
         self.actor_scale = actor_scale_enabled()
         self.full_stamp = self._published = None
+        self.profile = actor_appearance.Profile(self.path.parent, account) if full and self.actor_scale else None
+
+    @property
+    def active_profile(self):
+        return self.profile if self.template else None
+
+    def dress(self, body):
+        return self.profile.apply(body, self.raw) if self.active_profile else body
+
+    def count(self, body):
+        from room_pose import set_outfit_counter
+        return set_outfit_counter(body, directory=self.path.parent, profile=self.active_profile)
+
+    def _refresh(self):
+        profile = self.active_profile
+        if (not profile or not self.account or time.monotonic() < profile.due
+                or profile.pending is not None or (self.worker and self.worker.is_alive())):
+            return
+        profile.due = time.monotonic() + 120.
+        self.worker = threading.Thread(target=self._read_profile, args=(profile.revision,),
+                                       name="actor-profile", daemon=True)
+        self.worker.start()
+
+    def _read_profile(self, revision):
+        try:
+            outfit, counts = _fetch(self.account, full=True)
+        except Exception:
+            outfit, counts = {}, None
+        self.profile.pending = revision, outfit, counts
 
     def reconcile(self, body, committed):
         # A single immutable seed is authoritative, even if the command thread
         # has observed a new pair but not yet published its matching counter.
         if not self.actor_scale or not self.template or body is committed:
             return body
+        if self.profile and (self.profile.outfit or self.profile.wings):
+            return actor_appearance.reconcile(body, committed)
         cached = self._published
         if cached is None or cached[0] is not committed:
             fields = _fields(committed)
@@ -278,7 +314,11 @@ class Source:
             newer = (self.full_stamp or (0,))[0] > (self.stamp or (0,))[0]
             first, second = (full, self.path) if newer else (self.path, full)
             self.pair = self.pair or _read(first) or _read(second)
-            if self.pair is None and self.account:
+            if self.profile:
+                self.profile.load()
+                self.pair = self.pair or numbers(self.profile.outfit)
+                self._refresh()
+            elif self.pair is None and self.account:
                 # The account read can retry for over a minute. Never hold up room
                 # entry: poll() picks the cache file up once it has been written.
                 self.worker = threading.Thread(target=self._load, args=(self.account,),
@@ -332,4 +372,9 @@ class Source:
                 self.stamp, self.full_stamp = stamp, full_stamp
                 if pair != self.pair:
                     self._apply(pair)
+        if self.active_profile:
+            outfit = self.profile.poll(self.log)
+            if outfit:
+                self.observe(outfit)
+            self._refresh()
         return self.fit

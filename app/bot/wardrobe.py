@@ -33,6 +33,7 @@ import time
 from pathlib import Path
 
 import xg_paths
+from chat_output import outfit_name
 from outfit_transaction import serialized
 
 try:                                        # T24-2：按号存（5b12 还是 control/）
@@ -342,26 +343,30 @@ _LIST_WORDS = (("发型", "hair"), ("头发", "hair"), ("斗篷", "wing"), ("披
                ("背饰", "prop"), ("背挂", "prop"), ("鞋子", "feet"), ("鞋", "feet"),
                ("脸饰", "face"), ("面饰", "face"), ("眼镜", "face"), ("脸部", "face"), ("面部", "face"),
                ("披肩", "wing"), ("脖子", "neck"), ("领饰", "neck"), ("背部", "prop"), ("下装", "body"), ("靴子", "feet"), ("尾饰", "tail"), ("尾巴", "tail"), ("脸", "face"))
-_LIST_ALL = re.compile(r"所有|全部|全都|完整|每一?件|一个不漏|一件不漏|一个不落|一件不落")
-_LIST_ASK = re.compile(r"(?:拥有|有|会|能|可以)?(?:哪些|什么|啥|多少|几个|几件|几种|几款)|列出|列举|列一下|列个|列给|清单|列表|报一下|发出来|发给|发一下")
-_LIST_HAVE = re.compile(r"拥有|有")
-_LIST_VERB = re.compile(r"列出|列举|列一下|列个|列给|清单|列表|报一下|发出来|发给|发一下")
-_LIST_NOT = re.compile(r"换|穿|脱|戴|摘|背着|喜欢|觉得|推荐|适合|好看|想|送|买|礼包|没有|还差|缺|怎么|为什么|不要|别|[我他她它]")
+_LIST_ALL = re.compile(r"所有|全部|全都|完整|每一?件|一[个件]不[漏落]|全量|逐件|一览")
+_LIST_ASK = re.compile(r"哪些|什么|啥|多少|几个|几件|几种|几款")
+_LIST_VERB = re.compile(r"列(?:出|举|一下|下|个|给|一列|一遍)|报(?:一下|下|给|出来|一遍)|"
+                        r"发(?:来|出来|给|一下|下|一份|个|一遍|一发)|看看|看下|看一下|看一看|展示|告诉|罗列|盘点|[都全]发(?!光|言|型|色|饰|现)|[都全]列")
+_LIST_NOT = re.compile(r"换|穿(?!搭)|脱|戴|摘|背着|喜欢|觉得|推荐|适合|好看|送|买|礼包|没有|还差|缺|怎么|为什么|"
+                       r"不要|不用|别|不想|不必|不许|禁止|无需|停止|不是|取消|假如|如果|例如|比如|刚才|之前|"
+                       r"说过|说了|意思|又发|发过|发了|问题|错误|故障|太多|刷屏|打不开|没发|所有的?人|所有的?玩家|[我他她它]|[“”‘’\"'「」]")
+_LIST_ITEM = r"(?:装扮|衣服|服装|衣柜|衣橱|穿搭|外观|服饰|时装|装束|装饰|装扮物品)"
+_UNNAMED = "这件装扮"
 
 
 def parse_full_list(text):
-    """“列出所有装扮 / 你有哪些面具 / 把发型都发给我” → 部位列表；不是要完整清单返回 None。
-
-    “你有哪些衣服”不带“全部/所有”时仍走原来的简要列表。
-    """
-    s = re.sub(r"[\s，,。.!！?？~～、；;：:'\"“”‘’/／]+", "", str(text or ""))
+    """完整清单须在原话里点明范围。笼统的“你有哪些衣服”仍走简要列表。"""
+    s = re.sub(r"[\s，,。.!！?？~～、；;：:/／]+", "", str(text or ""))
     s = re.sub(r"^(?:小光|光崽|宝贝)", "", s)
-    if not s or len(s) > 40:
+    if not s or len(s) > 64:
         return None
-    # “给我列出”“发给我”里的我是收件人；“能穿的/可以换的”只是修饰，不是换装
-    s = re.sub(r"(?:发给|列给|报给|告诉|[给跟和向帮让])我(?:看看|看|听听|听)?", lambda m: "发给" if "发给" in m[0] or "列给" in m[0] else "", s)
+    # 区分请求的接收者与被查询的人；不解析引语、否定、换装和已发生的事。
+    s = re.sub(r"^(?:我想要?|我要|我能不能|我能|我可以)(?=看|知道|了解|你|请)", "看看", s)
+    s = re.sub(r"(发|列|报)我", r"\1给我", s)
+    s = re.sub(r"(发给|列给|报给|告诉|[给跟和向帮让])我(看看|看|听听|听)?",
+               lambda m: ("看看" if m[2] else "") + (m[1] if len(m[1]) > 1 else ""), s)
     s = re.sub(r"(?:能|可以|能够)(?:穿|换|戴|背)的?", "", s)
-    if _LIST_NOT.search(s):
+    if _LIST_NOT.search(s) or re.search(r"不(?:要|再|能|需要|准|用|可以|想)?(?:发|列|展示|报|告诉)", s):
         return None
     slots, rest = [], s
     for word, slot in _LIST_WORDS:
@@ -369,13 +374,19 @@ def parse_full_list(text):
             rest = rest.replace(word, "|")
             if slot not in slots:
                 slots.append(slot)
-    everything = _LIST_ALL.search(s)
+    everything = _LIST_ALL.search(s) or re.search(r"[都全](?:发|报|列|展示|晒)|(?:发|列|报)全", s)
+    listing = re.search(r"清单|列表|一览", s)
+    ask = (_LIST_VERB.search(s) or (_LIST_ASK.search(s) and "有" in s)
+           or re.search(r"(?:清单|列表|一览表?)(?:吧|呀|呢|啦|啊|呗|吗)?$", s))
     if slots:
-        asked = (_LIST_VERB.search(s) or (everything and (_LIST_HAVE.search(s) or re.match(r"^你?的?(?:所有|全部|完整)", s)))
-                 or (_LIST_ASK.search(s) and _LIST_HAVE.search(s)))
-        return [k for k, _ in FULL_SLOTS if k in slots] if asked else None
-    if everything and re.search(r"装扮|衣服|服装|衣柜|穿搭|外观|服饰", s):
-        return [k for k, _ in FULL_SLOTS]
+        bare = re.fullmatch(r"(?:你(?:的|有的|拥有的)?)?(?:所有|全部|完整)的?\|(?:[和及]?\|)*", rest)
+        return [k for k, _ in FULL_SLOTS if k in slots] if ask or bare else None
+    if re.search(_LIST_ITEM, s):
+        if re.search(r"多少|几个|几件|几种|几款", s) and not (listing or re.search(r"列|报|发给|发出|展示", s)):
+            return None
+        bare = re.fullmatch(r"(?:你(?:的|有的|拥有的)?)?(?:所有|全部|完整)的?" + _LIST_ITEM, s)
+        if bare or (ask and (everything or listing)):
+            return [k for k, _ in FULL_SLOTS]
     return None
 
 
@@ -419,18 +430,10 @@ class Wardrobe:
         if int(fid) == EMPTY_PROP_ID and not key:
             return "空背饰"
         hit = self.name_table().get(str(fid))
-        if isinstance(hit, dict) and hit.get("name"):
-            return hit["name"]
-        if key in KEY_ZH:
-            return KEY_ZH[key]
-        if key and key.startswith("CharSkyKid_"):
-            tail = key.split("_", 2)[-1]
-            if tail.lower() == "none":
-                return KEY_ZH.get(key, "空")
-            tail = re.sub(r"^(AP\d+|SO\d+|S\d+)", "", tail)
-            tail = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", tail).strip()
-            return tail or key
-        return f"#{fid}"
+        if key and key.startswith("CharSkyKid_") and key.lower().endswith("_none"):
+            return KEY_ZH.get(key, "空")
+        name = outfit_name(hit.get("name")) if isinstance(hit, dict) else None
+        return name or KEY_ZH.get(key, _UNNAMED)
 
     def load_unlocks(self, force=False):
         now = self.clock()
@@ -635,7 +638,9 @@ class Wardrobe:
         for it in owned:
             if slot and it["slot"] != slot:
                 continue
-            words = {_norm(it["name"]), _norm(it.get("key") or "")}
+            words = {_norm(it.get("key") or "")}
+            if it["name"] != _UNNAMED:
+                words.add(_norm(it["name"]))
             base = re.sub(r"(发型|斗篷|裤子|面具|背饰|鞋子|头饰|颈部|发饰|脸|腿|手臂)$", "", it["name"])
             if base and base != it["name"]:
                 words.add(_norm(base))
@@ -671,7 +676,9 @@ class Wardrobe:
             s, key = self._slot_and_key(row["key"])
             if s is None or (slot and s != slot):
                 continue
-            name = _norm(row.get("name") or "")
+            if not outfit_name(row.get("name")):
+                continue
+            name = _norm(row["name"])
             base = re.sub(r"(发型|斗篷|裤子|面具|背饰|鞋子|头饰|颈部|发饰|脸|腿|手臂)$", "", name)
             if text and (text == name or text == base or (len(text) >= 2 and (text in name or name in text))):
                 if int(fid) not in owned_ids:
@@ -721,7 +728,7 @@ class Wardrobe:
                 slots = {s for s in slots if _id_of(current.get(s))}
                 if len(slots) != 1:
                     if not slots:
-                        return {"ok": False, "reason": "not_wearing", "message": f"我没有戴着{target}呀"}
+                        return {"ok": False, "reason": "not_wearing", "message": f"我没有戴着{outfit_name(target) or _UNNAMED}呀"}
                     return {"ok": False, "reason": "ambiguous", "message": "你指的是" + "还是".join(
                         SLOT_LABEL.get(s, s) for s in sorted(slots)) + "？"}
                 slot = slots.pop()
@@ -758,6 +765,8 @@ class Wardrobe:
                 for it in hits[:4]:
                     if it["name"] not in names:
                         names.append(it["name"])
+                if len(names) == 1 and names[0] == _UNNAMED:
+                    return {"ok": False, "reason": "ambiguous", "message": "有几件都没有中文名，我分不清你要哪件"}
                 if len(names) == 1:
                     hits = [hits[0]]
                 else:
@@ -769,11 +778,8 @@ class Wardrobe:
             if known:
                 return {"ok": False, "reason": "not_owned",
                         "message": f"我没有{known[0]['name']}呢", "known": known[:3]}
-            if slot:
-                have = [it["name"] for it in owned if it["slot"] == slot]
-                tail = ("；我只有" + "、".join(have)) if have else ""
-                return {"ok": False, "reason": "not_found", "message": f"我没有{target or SLOT_LABEL.get(slot, '')}呢{tail}"}
-            return {"ok": False, "reason": "not_found", "message": f"我没有{target}呢"}
+            label = outfit_name(target) or SLOT_LABEL.get(slot, _UNNAMED)
+            return {"ok": False, "reason": "not_found", "message": f"我没有{label}呢"}
         it = hits[0]
         if it["equipped"]:
             return {"ok": False, "reason": "noop", "message": f"现在就穿着{it['name']}呢"}
@@ -841,8 +847,8 @@ class Wardrobe:
         after = outfit_set(resp)
         try:
             after = self.current(force=True)        # 任务要求：写完再读回核对
-        except RuntimeError as exc:
-            return {"ok": False, "reason": "reread_failed", "message": f"写完了但读不回来：{exc}",
+        except RuntimeError:
+            return {"ok": False, "reason": "reread_failed", "message": "改过了，但还没确认结果，稍后再看看吧",
                     "backup": str(backup), "before": current, "after": after, "response": str(resp)[:300]}
         changes = plan.get("changes") or []
         mismatches = []
@@ -899,8 +905,8 @@ class Wardrobe:
         resp = self.client.post(P_SET_OUTFIT, {"outfit": new})
         try:
             after = self.current(force=True)
-        except RuntimeError as exc:
-            return {"ok": False, "reason": "reread_failed", "message": f"写完了但读不回来：{exc}",
+        except RuntimeError:
+            return {"ok": False, "reason": "reread_failed", "message": "改过了，但还没确认结果，稍后再看看吧",
                     "backup": str(backup), "before": current, "response": str(resp)[:300]}
         mismatches = []
         got = _voice_int(after.get("voice"), None)
@@ -956,7 +962,7 @@ class Wardrobe:
         """按部位列能穿的，每条 ≤max_len；太长就分条，最多 max_parts 条。"""
         current = self.current()
         owned = self.owned_items(current)
-        rows = []
+        rows, unknown = [], 0
         for slot, label in SLOTS:
             items = [it for it in owned if it["slot"] == slot]
             if not items:
@@ -965,9 +971,14 @@ class Wardrobe:
             for it in items:
                 if it["id"] == fnv1a32("CharSkyKid_Prop_None"):
                     continue
+                if it["name"] == _UNNAMED or not outfit_name(it["name"]):
+                    unknown += 1
+                    continue
                 names.append(it["name"] + ("（穿着）" if it["equipped"] else ""))
             if names:
                 rows.append(f"{label}：" + "、".join(names))
+        if unknown:
+            rows.insert(0, f"还有 {unknown} 件没有中文名")
         lines, cur = [], ""
         for row in rows:
             if len(cur) + len(row) + (1 if cur else 0) > max_len:
@@ -1006,11 +1017,16 @@ class Wardrobe:
             rows = {}
             for it in items:
                 if ("hat" if it["slot"] == "horn" else it["slot"]) == slot:
-                    row = rows.setdefault(it["name"], [0, False])
+                    row = rows.setdefault(outfit_name(it["name"]) or _UNNAMED, [0, False])
                     row[0] += 1                        # 重名的是不同物品：合并显示并标出件数
                     row[1] = row[1] or it["equipped"]
-            out.append((label, [name + (f"×{n}" if n > 1 else "") + ("（穿着）" if worn else "")
-                                for name, (n, worn) in rows.items()], sum(n for n, _ in rows.values())))
+            count = sum(n for n, _ in rows.values())
+            unknown = rows.pop(_UNNAMED, (0, False))[0]
+            names = [name + (f"×{n}" if n > 1 else "") + ("（穿着）" if worn else "")
+                     for name, (n, worn) in rows.items()]
+            if unknown:
+                names.append(f"还有 {unknown} 件没有中文名")
+            out.append((label, names, count))
         return out
 
     def list_text(self):

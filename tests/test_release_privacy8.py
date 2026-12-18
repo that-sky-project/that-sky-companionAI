@@ -16,13 +16,16 @@ sys.path[:0]=[str(ROOT/'app'),str(ROOT/'app/bot')]
 import textcheck
 
 class ReleasePrivacyTests(unittest.TestCase):
-    def test_public_tree_has_no_red_lines_or_generated_assets(self):
+    def test_public_tree_has_no_red_lines_or_unreviewed_assets(self):
         report=scanner.inspect_tree(ROOT)
         self.assertTrue(report['ok'],report['findings'])
         self.assertGreater(report['files_scanned'],500)
 
     def test_apk_and_reference_payloads_absent(self):
-        self.assertFalse((ROOT/'app/assets/props').exists())
+        # Only the byte-pinned 421629 export replaces the former no-props rule.
+        bundled=ROOT/'app/assets/props'
+        self.assertEqual(list(bundled.iterdir()),[bundled/'0.16.8-421629'])
+        self.assertEqual(sum(p.is_file() for p in bundled.rglob('*')),176)
         self.assertFalse((ROOT/'app/ref/textrules').exists())
         for sub in ('app','tests','tools'):
             self.assertFalse(list((ROOT/sub).rglob('*.apk')))

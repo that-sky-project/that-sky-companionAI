@@ -14,6 +14,7 @@ from seat_exit_profiles import PROFILES as EXIT_PROFILES
 # TASK-i：工程保守交互值，不冒称APK原生按钮半径。静态座位的原规则不变。
 PROP_SEAT_INTERACTION_RADIUS = 1.25
 PROP_SEAT_AIR_WAIT_SECONDS = 20.0
+PROP_SEAT_WARM_SECONDS = 8.0
 # PlaceableDefs.json #439/#247；只移用相同GoSit2、scale=.075、marker scale=1.07的rig。
 # (offset, native marker首rotation分量)。该分量作Y角已由TableXmas侧座实录证实。
 PROP_SEAT_MARKERS = {
@@ -425,6 +426,77 @@ class SeatTiltControllerMixin:
             return False,'seat_interaction_geometry_changed',binding
         return ok,reason,binding
 
+    def _prop_seat_wait_terrain(self, seat, info, slot, ref):
+        """冷启动时只排一次构建，不向地形层提交未校验的行走目标。"""
+        adapter = getattr(self, '_terrain_adapter', None)
+        if getattr(adapter, 'seat_warmup', False) is not True:
+            return False
+        t = self.tracker
+        with t.lock:
+            version = t._slot_versions.get(slot)
+            valid = (ref and t.slots.get(slot) == ref and version is not None
+                     and t.ready and t.confirmed_map_id == self.map_id)
+            room = (self.map_id, t.room_generation, t.seat_epoch)
+        if (not valid or info[2] != 'live' or self.motion is not None or self.follow or self.holding
+                or self.social is not None or self._active_running()):
+            self._sit_failed('terrain_not_prepared', seat=seat)
+            return True
+        self._last_sit_failure = None
+        self._sit_pending = dict(warming=True, since=time.monotonic(), seat=seat, info=info,
+            room=room, command_seq=self._command_seq, ref=ref, slot=slot, version=version)
+        self._prop_seat_log('seat_terrain_wait', seat=seat, timeout=PROP_SEAT_WARM_SECONDS)
+        return True
+
+    def _prop_seat_warm_tick(self, pending, now):
+        """控制线程复验房间、喊话人和原座位；预热不重放命令，不新选座。"""
+        import stand_guard
+        if (pending['command_seq'] != self._command_seq or self.motion is not None
+                or self.follow or self.holding or self.social is not None or self._active_running()
+                or self.sitting is not None):
+            if pending is self._sit_pending:
+                self._sit_pending = self._home_sit_pending = None
+            return False
+        seat, info, slot = pending['seat'], pending['info'], pending['slot']
+        t = self.tracker
+        with t.lock:
+            current = (t.ready and t.confirmed_map_id == self.map_id
+                       and pending['room'] == (self.map_id, t.room_generation, t.seat_epoch))
+            near = (t.origins.get(slot) if t.slots.get(slot) == pending['ref']
+                    and t._slot_versions.get(slot) == pending['version'] else None)
+            taken = seat in t.seated.values()
+        if not current:
+            reason = 'seat_room_changed'
+        elif near is None:
+            reason = 'seat_target_missing'
+        elif taken:
+            reason = 'seat_taken'
+        elif now - pending['since'] >= PROP_SEAT_WARM_SECONDS:
+            reason = 'terrain_not_prepared'
+        elif not getattr(self, '_terrain_prepared', False):
+            return False
+        elif not t.props_assets_ready:
+            reason = 'seat_prop_assets_unavailable'
+        elif not stand_guard.current(self, getattr(self, '_terrain_adapter', None)):
+            reason = 'terrain_not_prepared'
+        elif self._seat_candidates()[0].get(seat) != info:
+            reason = 'no_seat'
+        elif not self._seat_in_range(info[0], near):
+            reason = 'seat_too_far'
+        else:
+            if self._is_home_map():
+                invalid = self._home_sit_invalid(seat, info)
+                if invalid is not None:
+                    self._home_sit_failed('seat_taken', seat, invalid)
+                    return True
+            if pending is self._sit_pending and pending['command_seq'] == self._command_seq:
+                self._sit_pending = None
+                self._prop_seat_log('seat_terrain_ready', seat=seat)
+                self._approach_seat(seat, info, self.position, near[:3], pending['ref'], since=pending['since'])
+            return True
+        if pending is self._sit_pending:
+            self._sit_failed(reason, seat=seat)
+        return True
+
     def _prop_seat_try_interact(self,seat,info,here,*,takeover=False):
         if not self._prop_seat_dynamic_work():return False
         if getattr(self,'_air_motion',None) is not None:return False
@@ -438,6 +510,9 @@ class SeatTiltControllerMixin:
         try:ok,reason,binding=self._prop_seat_interaction_check(seat,info,here)
         except SeatTrackerPending:
             ok,reason,binding=None,'seat_tracker_pending',None
+        except (ValueError, TypeError, KeyError) as exc:
+            self._sit_failed('unsafe_approach',seat=seat,stop=not takeover,detail=str(exc)[:120])
+            return True
         if ok is False:
             self._prop_seat_log('seat_interaction_wait',seat=seat,reason=reason)
             return False

@@ -92,7 +92,7 @@ CATALOG_DATA = GAME_DIR / "catalog"
 
 
 def props_dir(game_version: str | None = None) -> Path:
-    """用户本机生成的版本专属道具目录；绝不回退到随包 APK 几何。"""
+    """本机生成、清理只用此目录；随包只读目录仅在加载时回退。"""
     version = GAME_VERSION if game_version is None else game_version
     if not isinstance(version, str) or re.fullmatch(r'[0-9][A-Za-z0-9_.-]{0,79}', version) is None:
         raise ValueError('props_game_version')
@@ -127,7 +127,8 @@ TOOLS = APP / "tools"
 WEB = APP / "web"
 CONFIG_DIR = APP / "config"
 ASSETS = APP / "assets"                       # 随包只读运行时资产
-PROP_ASSETS = props_dir()                       # 用户本地生成；冷预载 + RAM LRU
+PROP_ASSETS = props_dir()                     # 本机可写；优先使用
+BUNDLED_PROP_ASSETS = ASSETS / "props" / GAME_VERSION  # 同版本只读副本
 
 # 运行入口（服务器优先用 release 的那份，保持原行为）
 RELEASE_BOT_ENTRY = RELEASE / "bot/experimental_ground_entry.py"

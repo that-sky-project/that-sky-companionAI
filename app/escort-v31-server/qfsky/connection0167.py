@@ -478,7 +478,7 @@ def run_connection(prepared,duration,cancel,emit,*,same_peer_moves=None,external
                 if is_long and os.environ.get('QFLY_DATA_DIR'):
                     import json
                     path=Path(os.environ['QFLY_DATA_DIR'])/('home-long-terminal-'+str(time.time_ns())+'.local.json')
-                    record={'message_type':message.message_type,'body_hex':message.body.hex(),
+                    record={'message_type':message.message_type,
                             'body_length':len(message.body),'elapsed':round(time.monotonic()-start,3)}
                     tmp=path.with_suffix('.tmp')
                     with tmp.open('x',encoding='utf-8') as f:json.dump(record,f)
@@ -775,7 +775,15 @@ def run_connection(prepared,duration,cancel,emit,*,same_peer_moves=None,external
                     except __import__('queue').Empty:request=None
                     if request is not None:
                         same_peer_attempt_started=True
+                        # T173: only pre-registration and fully committed states are safe
+                        # for a fresh segment. Local registration ACK is not a roster.
+                        source_map=prepared.map_id
+                        def stage(name):
+                            result['same_peer_stage']=name
+                            r3_log('same_peer_transition',stage=name,source_map=source_map,target_map=request['level'])
+                        stage('guard')
                         if request['guard']() is not True:raise ConnectionFault('same_peer_stale_request')
+                        stage('prepare')
                         target=prepare_current_long(prepared.account,BUILD,request['level'],
                             variant=request.get('variant'))
                         def target_engine(target,next_transport,roster,epoch,now,binding):
@@ -790,8 +798,13 @@ def run_connection(prepared,duration,cancel,emit,*,same_peer_moves=None,external
                             prepared,body=target,new_registration
                             fields=dict(pump._fields)
                             request['after_install'](target)
+                        def before_target(target):
+                            stage('install')
+                            request['before_install'](target)
+                        stage('registration')
                         detail=pump.change_level_same_peer(target,guard=request['guard'],commit_guard=request['commit_guard'],
-                            make_engine=target_engine,before_install=request['before_install'],after_install=after_target)
+                            make_engine=target_engine,before_install=before_target,after_install=after_target)
+                        stage('committed')
                         update(map_id=target.map_id,scene=target.scene,phase='observing',
                             same_peer_scene_revision=result.get('same_peer_scene_revision',0)+1,
                             enter_game_valid=False,local_registration_acked=True,server_roster_received=False,
@@ -865,12 +878,12 @@ def run_connection(prepared,duration,cancel,emit,*,same_peer_moves=None,external
         except Exception:
             pass  # 不得替换原异常、吞掉 close 或改变下面的分类。
         if is_long and os.environ.get('QFLY_DATA_DIR'):
-            # Sensitive diagnostic text stays in excluded local runtime storage.
+            # Never persist exception text, response data or traceback locals.
             try:
-                import json,traceback
+                import json
                 path=Path(os.environ['QFLY_DATA_DIR'])/('home-long-fault-'+str(time.time_ns())+'.local.json')
-                diagnostic={'exception_type':type(exc).__name__,'message':str(exc)[:2000],
-                    'traceback':traceback.format_exc(limit=10)[-12000:],'phase':result['phase']}
+                diagnostic={'exception_type':type(exc).__name__,'phase':result['phase'],
+                    'same_peer_stage':result.get('same_peer_stage') if same_peer_attempt_started else None}
                 tmp=path.with_suffix('.tmp')
                 with tmp.open('x',encoding='utf-8') as f:json.dump(diagnostic,f,ensure_ascii=False)
                 os.replace(tmp,path)
@@ -930,7 +943,9 @@ def run_connection(prepared,duration,cancel,emit,*,same_peer_moves=None,external
         if client is not None:
             try:client._local.close()
             except Exception:pass
-        if same_peer_attempt_started:result['same_peer_level_update_failed']=True
+        if same_peer_attempt_started:
+            result.update(same_peer_level_update_failed=True,same_peer_failure_stage=result.get('same_peer_stage'),
+                          same_peer_source_map=source_map,same_peer_target_map=request.get('level'))
         update(running=False,finished=True)
     return result
 

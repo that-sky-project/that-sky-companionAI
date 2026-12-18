@@ -1,4 +1,4 @@
-"""Release 8 local-only prop assets and independent cleanup; synthetic fixtures."""
+"""Release 8 local prop assets with the bundle absent and independent cleanup; synthetic fixtures."""
 from pathlib import Path
 import copy
 import hashlib
@@ -30,6 +30,8 @@ class LocalRuntimeTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root=Path(self.temp.name).resolve()
         self.assets=self.root/'game/0.16.8-421629/props'
+        # Exercise the original local-only failure cases with no installation fallback.
+        self.enterContext(patch.object(xg_paths,'BUNDLED_PROP_ASSETS',self.root/'missing-bundle'))
         self.tracker=room_pose.RoomTracker()
         self.calls=[]
         class Backend:

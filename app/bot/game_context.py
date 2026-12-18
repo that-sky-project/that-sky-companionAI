@@ -5,6 +5,8 @@ import re
 import time
 from pathlib import Path
 
+from chat_output import outfit_name
+
 ROOM_SCHEMA = "cn0167-room-status-v1"
 PLAYER_SCHEMA = "cn0167-player-status-v1"
 PROFILE = "netease-android-0.16.8-421629"
@@ -13,7 +15,7 @@ MAX_STATE_BYTES = 256 * 1024
 SLOTS = ("body", "wing", "hair", "mask", "neck", "feet", "horn", "face", "prop", "hat")
 # Reuse the existing API slot labels, without copying its different ordering.
 LABELS = {"body": "裤子", "wing": "斗篷", "hair": "发型", "mask": "面具",
-          "neck": "颈部", "feet": "鞋子", "horn": "头饰", "face": "face槽",
+          "neck": "颈部", "feet": "鞋子", "horn": "头饰", "face": "面饰",
           "prop": "背饰", "hat": "发饰"}
 SOURCE = "当前房间实时观测"
 NOT_RELATION = "邀请和目标标记不代表对方已接受、已牵手或已点亮。"
@@ -178,18 +180,24 @@ def reply_lines(result):
         return [result.get("error") or _unknown()["error"]]
     lines = []
     if "outfit" in result:
-        lines.append("房间实时装扮，染色暂只显示代码：")
-        pending = ""
+        pending, unknown = "你现在穿着：", 0
         for part in result["outfit"]:
-            name = part["name"] or "名称未知(ID" + str(part["field_id"]) + ")"
-            codes = "/".join(str(x) for x in part["tint_codes"])
-            item = part["label"] + "：" + name + "，染色码" + codes
+            name = outfit_name(part.get("name"))
+            if not name:
+                if part.get("field_id"):
+                    unknown += 1
+                continue
+            item = part["label"] + "：" + name
             if pending and len(pending) + len(item) + 1 > 56:
                 lines.append(pending)
                 pending = ""
-            pending += ("；" if pending else "") + item
-        if pending:
+            pending += ("；" if pending and not pending.endswith("：") else "") + item
+        if pending and not pending.endswith("："):
             lines.append(pending)
+        if unknown:
+            lines.append(f"还有 {unknown} 件没有中文名")
+        if not lines:
+            lines.append("我还看不清你的装扮")
     if "social" in result:
         social = result["social"]
         lines.append("实时座位标记：" + ("坐着" if social["seated"] else "未坐下"))
@@ -197,7 +205,7 @@ def reply_lines(result):
         if offer is None:
             lines.append("未观察到本人发起中的互动邀请")
         else:
-            lines.append("互动邀请代码" + str(offer["type_code"]) + "，目标：" + offer["target"]["label"])
+            lines.append("正在邀请：" + offer["target"]["label"])
         lines.append("举烛目标标记：" + social["candle_target"]["label"])
         lines.append(NOT_RELATION)
     return lines

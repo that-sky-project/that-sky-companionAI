@@ -1,6 +1,7 @@
 """Generate optional collision candidates from a user-selected local APK.
 
-No catalog, source mesh, reviewed geometry array, APK, or account data is bundled.
+A versioned, read-only generated catalog and its geometry shards ship with the app.
+The APK, original source meshes and account data are not bundled.
 Unknown APK identities fail closed; generated data belongs to the user's versioned data directory.
 """
 from __future__ import annotations
@@ -13,7 +14,6 @@ import shutil
 import tempfile
 import uuid
 import zipfile
-from .apk_identity import validate_apk_members
 
 BUILD = 421629
 VERSION = '0.16.8'
@@ -47,6 +47,22 @@ def _write(path,doc):
     os.replace(temporary,path)
     return hashlib.sha256(raw).hexdigest()
 
+def load_runtime_catalog(local, *, expected_build=None):
+    """冷加载：整份验收，绝不拼接两个来源，也不把随包目录用作生成目标。"""
+    import xg_paths
+    from skyterrain.props import load_generated_catalog
+
+    if expected_build is None:
+        from qfsky.version_profile import CURRENT_BUILD
+        build = xg_paths.GAME_VERSION.rsplit('-', 1)[-1]
+        expected_build = int(build) if build.isdecimal() else CURRENT_BUILD
+    try:
+        return local, load_generated_catalog(local, expected_build=expected_build)
+    except (OSError, ValueError, TypeError, OverflowError):
+        bundled = xg_paths.BUNDLED_PROP_ASSETS
+        return bundled, load_generated_catalog(bundled, expected_build=expected_build)
+
+
 def validate_generated(output_dir, expected_build=None):
     """Read-only validation shared with the runtime, including every shard pin."""
     result=dict(ready=False,count=0,known=0,code='props_missing',message='尚未生成本版本道具',warnings=[])
@@ -68,6 +84,7 @@ def validate_generated(output_dir, expected_build=None):
     return result
 
 def _build(apk, scratch, progress):
+    from .apk_identity import validate_apk_members
     from .prop_build.extract import build_all_index
     from .prop_build.budget import extend
     progress(dict(stage='validate',message='正在校验 APK 原生库与道具资源子集'))

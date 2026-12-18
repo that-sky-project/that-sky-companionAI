@@ -14,17 +14,21 @@ def props_status(root: Path, profile=None) -> dict:
     """Use the runtime's full generated-catalog validator, never a saved checkbox."""
     import sys
     from .common import APP_ROOT
+    import xg_paths
     root = Path(root)
     result = {"ready": False, "state": "missing", "code": "props_missing", "count": 0,
-              "known": 0, "message": "道具形状尚未生成，请单独补生成；当前暂停道具地形与坐座位，行走可用。"}
-    if not (root / "generation.json").is_file() or not (root / "catalog.json").is_file():
-        return result
+              "known": 0, "message": "道具形状缺失，请重新安装或修复安装。"}
     try:
+        if not any(path.is_absolute() and not path.drive.startswith("\\\\")
+                   and (path / "generation.json").is_file() and (path / "catalog.json").is_file()
+                   for path in (root, xg_paths.BUNDLED_PROP_ASSETS)):
+            return result
         source = str(APP_ROOT / "src")
         if source not in sys.path:
             sys.path.insert(0, source)
-        from skyterrain.props import load_generated_catalog
-        load_generated_catalog(root, expected_build=(profile or {}).get("build"))
+        from .props import load_runtime_catalog
+        root, _ = load_runtime_catalog(root, expected_build=(profile or {}).get("build"))
+        bundled = root == xg_paths.BUNDLED_PROP_ASSETS
         proof = read_json(root / "generation.json", {}) or {}
         counts = proof.get("counts") or {}
         ready = counts.get("ready", proof.get("ready", 0))
@@ -32,11 +36,12 @@ def props_status(root: Path, profile=None) -> dict:
         if type(ready) is not int or ready <= 0 or type(known) is not int or known < ready:
             raise ValueError("props_counts_invalid")
         result.update(ready=True, state="ready", code="", count=ready, known=known,
-                      message="道具形状已生成：%d 种；运行时按实际校验结果使用。" % ready)
+                      source="bundled" if bundled else "local",
+                      message="%s道具形状已校验，%d 种可用。" % ("随包" if bundled else "本机", ready))
         return result
     except Exception:
         result.update(state="invalid", code="props_invalid",
-                      message="道具形状缺失或校验未通过，请单独补生成；当前暂停道具地形与坐座位，行走可用。")
+                      message="道具形状校验未通过，请重新安装或修复安装。")
         return result
 
 
